@@ -89,6 +89,42 @@ class MediaControllerEngine(
      *  loadQueue 换队列重置 + 队列边界兜着）。 */
     private var autoSkipInFlight = false
 
+    /**
+     * loadQueue 的代次（P1 修复配套）。
+     *
+     * 封面解码移到后台后，一次 loadQueue 会跨越若干帧才真正下发。用户快速连续切歌
+     * （或换歌单）时会有多次任务在跑，只有**最后一次**允许碰播放器——否则先完成的
+     * 旧任务会把过期队列盖上去，表现为「点了 B 却在放 A」。
+     */
+    private var loadQueueGeneration = 0
+
+    /**
+     * 封面解码专用单线程：解码 + JPEG 压缩是 CPU 密集且要读文件，绝不能跑在 UI 线程
+     * （旧实现直接同步跑在 loadQueue 里，最多 48 次解码 → 点播放卡 0.3~1s / ANR）。
+     *
+     * 单线程而非线程池：解码是短任务、有先后语义（最后一次 loadQueue 必须最后落地），
+     * 串行执行天然让它们按发起顺序完成，配合代次守卫最省心，也不会打满 CPU。
+     */
+    private val artworkExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "coverart-encode").apply { isDaemon = true }
+    }
+
+    /** 主线程 Handler：后台解码完成后回主线程下发播放器命令（MediaController 要求主线程） */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * 异步 loadQueue 期间用户的「播放/暂停意图」覆盖值。
+     *
+     * 为什么必须有（异步化的代价）：loadQueue 现在要等封面解码完才下发，这段窗口里
+     * 队列还没到播放器。若用户在窗口内点了暂停，`controller.pause()` 作用在**旧队列**
+     * 上、随后异步任务回来执行 `playWhenReady = autoPlay(true)` 又把它拉回播放 ——
+     * 用户点了暂停却继续播。反之窗口内点播放同理。
+     *
+     * 语义：null = 用户没干预，按调用方传入的 autoPlay；非 null = 用户显式指定过，
+     * 异步下发时以它为准，然后清空（一次性覆盖，不影响后续切歌）。
+     */
+    private var pendingPlayIntent: Boolean? = null
+
     init {
         controller.addListener(
             object : Player.Listener {
@@ -443,15 +479,61 @@ class MediaControllerEngine(
         // 上报后由 AppState.onError 清播放态，不会出现「界面在播、实际没声」的假象。
         if (!checkConnected()) return
         val idx = startIndex.coerceIn(0, (specs.size - 1).coerceAtLeast(0))
-        val items = specs.map { it.toMediaItem() }.withArtwork(specs, idx)
         val startPositionMs = if (startSec > 0f) (startSec * 1000).toLong() else C.TIME_UNSET
-        controller.setMediaItems(
-            items,
-            /* startIndex = */ idx.coerceIn(0, (items.size - 1).coerceAtLeast(0)),
-            /* startPositionMs = */ startPositionMs,
-        )
-        controller.prepare()
-        controller.playWhenReady = autoPlay
+
+        // ── 封面解码移到后台线程（P1 修复）──
+        //
+        // 旧实现在这里同步 `specs.map { it.toMediaItem() }.withArtwork(specs, idx)`：
+        // withArtwork 最多尝试 MAX_ATTEMPTS=48 首，每首「解码 + JPEG 压缩」8~20ms，
+        // 而 loadQueue 由 AppState.startCurrent 在 **UI 线程**调用 → 点播放/切歌时
+        // 主线程被占 0.3~1s，低端机直接 ANR。预算 break 只约束**字节数**，不约束
+        // **尝试次数**：封面缺失或很小的队列照样跑满 48 次解码。
+        //
+        // 现在：解码在单线程 executor 上跑，完成后回到主线程再下发 setMediaItems。
+        // 三个必须点：
+        // 1. **代次守卫**：用户快速连续切歌会排队多次 loadQueue，旧任务解码完必须
+        //    自己作废，否则会把过期队列盖到新队列上（听 A 却显示 B）。
+        // 2. **失败也要下发**：解码是装饰，绝不能让「封面读不出来」导致队列下发不出去
+        //    （那等于不能播放）。所以 withArtwork 内部已 runCatching，这里再加一层兜底。
+        // 3. **断连重检**：解码期间服务可能已断开，回到主线程必须重新 checkConnected，
+        //    否则 setMediaItems 抛 IllegalStateException（正是本类开头注释记录的事故）。
+        // **新一次 loadQueue 作废任何更早的播放意图**（P0 修复，见 pendingPlayIntent 的 KDoc）。
+        //
+        // 旧实现只在「异步任务成功落地」时消费 pendingPlayIntent，于是它会在**没有装载在飞**
+        // 的时候一直残留：用户按一次暂停 → pendingPlayIntent=false 且无人消费；几分钟后点
+        // 另一首歌 → 新的 loadQueue 落地时读到这个陈旧 false → playWhenReady=false →
+        // **队列装好了却不播**，而 AppState.startCurrent 早已乐观置 playing=true，
+        // 界面显示在播、实际无声、进度也不动。只有再点一次歌才恢复（那时才被消费掉）。
+        //
+        // 语义上 pendingPlayIntent 表达的是「**这一次解码窗口内**用户干预过播放态」，
+        // 窗口之外的值没有意义。所以每开一个新窗口就先清空，只保留窗口内新写入的意图。
+        pendingPlayIntent = null
+        val gen = ++loadQueueGeneration
+        artworkExecutor.execute {
+            val items = runCatching {
+                specs.map { it.toMediaItem() }.withArtwork(specs, idx)
+            }.getOrElse { e ->
+                Log.w(TAG, "withArtwork failed, falling back to plain items", e)
+                specs.map { it.toMediaItem() }
+            }
+            mainHandler.post {
+                // 代次不符 = 已被更新的一次 loadQueue 取代：直接丢弃，不碰播放器。
+                // 注意**不能清 pendingPlayIntent**：用户意图是针对「当前该播/该停」的，
+                // 更新的一次 loadQueue 仍应尊重它。
+                if (gen != loadQueueGeneration) return@post
+                if (!checkConnected()) return@post
+                controller.setMediaItems(
+                    items,
+                    /* startIndex = */ idx.coerceIn(0, (items.size - 1).coerceAtLeast(0)),
+                    /* startPositionMs = */ startPositionMs,
+                )
+                controller.prepare()
+                // 尊重解码窗口内用户的显式播放/暂停意图（见 pendingPlayIntent 的 KDoc）：
+                // 用户点过就以他为准，否则按调用方意图。覆盖值一次性消费。
+                controller.playWhenReady = pendingPlayIntent ?: autoPlay
+                pendingPlayIntent = null
+            }
+        }
     }
 
     override fun setRepeatMode(repeatAll: Boolean, repeatOne: Boolean) {
@@ -560,10 +642,13 @@ class MediaControllerEngine(
     }
 
     override fun play() {
+        // 记下用户意图：若此刻有异步 loadQueue 在跑，它下发时必须以此为准
+        pendingPlayIntent = true
         if (checkConnected()) controller.play()
     }
 
     override fun pause() {
+        pendingPlayIntent = false
         if (checkConnected()) controller.pause()
     }
 
@@ -726,6 +811,14 @@ class MediaControllerEngine(
     }
 
     override fun release() {
+        // 后台解码任务不再有意义（controller 即将释放），shutdown 让排队任务尽快结束。
+        // 已在跑的那一次会因代次/断连守卫在回主线程时自行放弃。
+        runCatching { artworkExecutor.shutdownNow() }
+        mainHandler.removeCallbacksAndMessages(null)
         controller.release()
+    }
+
+    private companion object {
+        const val TAG = "MediaControllerEngine"
     }
 }

@@ -608,6 +608,11 @@ fun GlassApp(
                 if (audioNow && !audioBefore && !state.realLibraryLoaded) {
                     loadRealLibrary() // 真曲库未装载才扫：记住上次授权态，普通回前台不重扫
                 }
+                // 注：悬浮窗权限的回读放在**重放 LaunchedEffect** 里（见 desktopLyricsController
+                // 那段），不在这里 —— 本观察者声明在桌面歌词状态之前，引用不到它们。
+                // 重放路径已覆盖「权限被收回」的两个入口：App 重启（重放触发）与
+                // 用户从系统设置返回后 controller 重建。普通回前台不重建 controller，
+                // 那种情况下用户是主动去改权限的，回来再拨一次开关即可看到权限引导。
             }
         }
         activity?.lifecycle?.addObserver(lifecycleObserver)
@@ -775,8 +780,28 @@ fun GlassApp(
     // 服务连上（controller 就绪）后按最新状态重放一次：覆盖「进程被杀 → 系统续播拉起
     // 服务 → 用户再打开 App」的场景。服务端不持久化开关（悬浮窗是显示瞬态，自动弹窗
     // 反而打扰），所以每次 App 启动都要重放
+    //
+    // ⚠️ 重放前必须**回读权限**（P2 修复，2026-11-27 模拟器实测复现）：
+    // 旧实现无条件把 `desktopLyricsOn`（磁盘上的持久化偏好）重放下去。用户在系统设置里
+    // 撤销「显示在其他应用上层」后，服务端 `DesktopLyricsController.show()` 会返回 false
+    // （`Settings.canDrawOverlays` 为假），但那个返回值被忽略、命令仍回 RESULT_SUCCESS；
+    // 而 UI 侧只在**用户拨开关**时校验权限（见 onDesktopLyricsChange），重放路径不校验。
+    // 结果：设置页仍显示「播放中显示悬浮歌词，可拖动」，实际没有任何悬浮窗，也没有提示。
+    // 实测：appops 置 deny 后重启 App，副标题仍显示已开启，dumpsys 确认无 overlay 窗口。
+    //
+    // 修法：把「偏好」与「当前能不能真的显示」区分开 —— 权限已失效时不再重放，
+    // 并把开关回滚为关闭 + 落盘，让 UI 与事实一致；同时给一条横幅说明原因。
+    // 只在**重放**这条路径回滚：用户主动拨开关时走 onDesktopLyricsChange 的权限引导，
+    // 那里的体验是「跳授权页」，不该被这里的静默回滚抢走。
     LaunchedEffect(desktopLyricsController) {
         val controller = desktopLyricsController ?: return@LaunchedEffect
+        if (desktopLyricsOn && !Settings.canDrawOverlays(context)) {
+            desktopLyricsOn = false
+            scope.launch { DesktopLyricsStore.write(context, false) }
+            ioMessage = "桌面歌词已关闭：悬浮窗权限被系统收回，请在系统设置中重新允许「显示在其他应用上层」"
+            sendDesktopLyricsCommand(controller, false)
+            return@LaunchedEffect
+        }
         sendDesktopLyricsCommand(controller, desktopLyricsOn)
     }
 
@@ -1212,6 +1237,10 @@ fun GlassApp(
             visualStyle = state.visualStyle,
         ) {
             val appHazeState = rememberHazeState()
+            // 播放页世界的 haze 源（2026-11-29 上提到根层，原在覆盖层内创建）：模态面板宿主
+            // 在播放页打开时也要采样「播放页的世界」，见 ModalSheetHost 调用点的换源注释。
+            // 宿主只在 !flight.isActive 时渲染，而渲染时覆盖层必在组合中——上提不改变任何时序。
+            val playerHazeState = rememberHazeState()
             // 真曲库无封面占位走极光派生色；演示内容保留设计稿色（R8 #10/#11）
             val origin = if (state.realLibraryLoaded) LibraryOrigin.Live else LibraryOrigin.Demo
             CompositionLocalProvider(LocalHazeState provides appHazeState, LocalLibraryOrigin provides origin) {
@@ -1296,20 +1325,41 @@ fun GlassApp(
                     // 照片模式：极光让位（两份背景同时画没有意义，且照片是不透明的）。
                     val photoActive = state.backgroundMode == BackgroundMode.Photo &&
                         state.photoBacking?.bitmap != null
-                    if (rootAuroraVisible && !photoActive) {
-                        // 根极光纳入 app 级 haze 源：飞行替身玻璃（FlightGlassPanel 消费 appHaze）
-                        // 在飞行期始终有一份**活的**极光可模糊。旧结构 appHaze 只含内容 Box，
-                        // 而内容 Box 被 baseContentAlpha 随飞行淡出 → 替身 haze 失去输入退化为
-                        // 平灰 tint（录屏「灰板」），落定真控制台又透出活极光 → 灰→彩跳变。
-                        // 根极光在 recede<1（即整个进入/退出飞行期）恒在，补进源后替身全程带彩。
-                        //
-                        // 拟物档（2026-11 真机修正）：**不画极光，改画机身**。
-                        // 真机验证发现：切到拟物后所有面板都成了不透明实体，但背后仍是
-                        // 会漂移的彩色极光，读作「塑料机身浮在极光里」——既不是实体设备
-                        // 也不是玻璃。拟物的物理前提是「一块放在桌上的设备」，背景必须是
-                        // 机身本身。机身背景同样要进 hazeSource：玻璃档切回来时飞行替身
-                        // 仍需一份可采样的底（且拟物档本身不消费，无额外代价）。
-                        Box(Modifier.fillMaxSize().hazeSource(appHazeState)) {
+                    // ── 极光源必须**常驻组合**：P0 修复（飞行一次后迷你条变不透明）──
+                    //
+                    // appHazeState 上有两个源：这份极光、和下面的内容区。双源的采样叠放
+                    // 次序由 `HazeState._areas` 的插入序 + `sortBy(zIndex)` 决定。
+                    //
+                    // 旧写法把 `if (rootAuroraVisible)` 套在**整个 hazeSource Box 外面**：
+                    // 播放页完全打开时 recede==1f → 整个源离开组合 → `onDetach` 把它的 area
+                    // 从列表里摘掉；退出飞行时重新组合 → 新的 HazeSourceNode → `onAttach`
+                    // 把 area **追加到列表末尾**。两个源都用默认 zIndex=0f，sortBy 是稳定
+                    // 排序、挡不住这种反转，于是顺序从 [极光, 内容] 翻成 [内容, 极光]
+                    // → 采样时极光（不透明全屏渐变）画在内容之上 → 内容被完全遮死
+                    // → 模糊结果退化成一片纯色 → 迷你条读作**不透明板**，
+                    // 且此后一直不恢复（只有重启进程才复原）。
+                    //
+                    // 修复：把门控**下沉到源内部**，只控制「画不画极光」，不再控制源本身
+                    // 的组合。源始终在组合里，area 从头到尾是同一个对象、位置不变，
+                    // 插入序永远 [极光, 内容] —— 顺序问题从根上消失。
+                    //
+                    // 为什么不改用 zIndex 给两个源定序：haze 对「位于某个源子树内部的
+                    // effect」会用 `area.zIndex < ancestorSourceNode.zIndex` 过滤
+                    // （HazeEffectNode.updateEffect）。改动 zIndex 会连带改变内容区内部
+                    // 玻璃（曲库搜索胶囊等）的采样集合，属于不可控的行为变化；
+                    // 而「常驻源 + 内部门控」只修 P0，不触碰任何既有采样语义。
+                    //
+                    // 性能不倒退：原优化要省的是「播放页完全盖住后仍在跑三条 infinite tween」，
+                    // 而那是 AuroraBackground 自身的动画开销 —— 门控下沉后它照样不组合，
+                    // 省下的正是那部分；多出来的只是一个空源的图层（全屏透明，绘制无成本）。
+                    Box(Modifier.fillMaxSize().hazeSource(appHazeState)) {
+                        if (rootAuroraVisible && !photoActive) {
+                            // 拟物档（2026-11 真机修正）：**不画极光，改画机身**。
+                            // 真机验证发现：切到拟物后所有面板都成了不透明实体，但背后仍是
+                            // 会漂移的彩色极光，读作「塑料机身浮在极光里」——既不是实体设备
+                            // 也不是玻璃。拟物的物理前提是「一块放在桌上的设备」，背景必须是
+                            // 机身本身。机身背景同样在 hazeSource 内：玻璃档切回来时飞行替身
+                            // 仍需一份可采样的底（且拟物档本身不消费，无额外代价）。
                             if (state.visualStyle == VisualStyle.Skeuomorph) {
                                 SkeuomorphBackground()
                             } else {
@@ -1735,13 +1785,13 @@ fun GlassApp(
                         },
                     ) {
                         Box(Modifier.fillMaxSize()) {
-                            // 播放页 haze 源上收到此（原在 PlayerScreen 内创建）：控制台玻璃
-                            // 必须模糊「它背后」的背景，而背景（极光/照片）是本 Box 的子层、
-                            // 不在 PlayerScreen 子树内。旧结构 playerHaze 源只含顶栏+舞台，
+                            // 播放页 haze 源（**创建点已上提到根层**，原在 PlayerScreen 内创建）：
+                            // 控制台玻璃必须模糊「它背后」的背景，而背景（极光/照片）是本 Box 的
+                            // 子层、不在 PlayerScreen 子树内。旧结构 playerHaze 源只含顶栏+舞台，
                             // 控制台区域采样为空 → 玻璃退化为奶白/黑平板、背后内容不糊（透字）。
                             // 上收后背景与控制台消费同一状态，控制台真正糊到背后的极光/照片。
-                            val playerHaze = rememberHazeState()
-                            CompositionLocalProvider(LocalHazeState provides playerHaze) {
+                            // 上提到根层的额外收益：模态面板宿主可在播放页打开时切到同一世界。
+                            CompositionLocalProvider(LocalHazeState provides playerHazeState) {
                             // 覆盖层自带背景（否则整屏透明会透视到下层曲库），
                             // 但**透明度必须跟播放页内容的揭示曲线同步**（softAlpha）：
                             // 飞行期播放页是「先不可见、随 t 渐显」的，极光若一上来就不透明，
@@ -1756,7 +1806,7 @@ fun GlassApp(
                             Box(
                                 Modifier
                                     .fillMaxSize()
-                                    .hazeSource(playerHaze)
+                                    .hazeSource(playerHazeState)
                                     .graphicsLayer { alpha = flight.softAlpha() },
                             ) {
                                 if (photoActive) {
@@ -1782,11 +1832,24 @@ fun GlassApp(
                     // 与「歌曲操作」也经 modal.show 打开，宿主若在覆盖层之下，
                     // 面板会被整屏播放页盖住 —— 点了没反应。
                     // 同时它不在后退层内，面板玻璃不受 recede 缩放影响（本就该全屏正立）。
-                    // 内容区 hazeSource 的兄弟层：面板玻璃不在 app 级源子树内（铁律①），
-                    // 消费的模糊源统一为 app 级（appHazeState）。
+                    //
+                    // **面板玻璃按「当前世界」采样**（2026-11-29 缺陷「队列面板后透出其他专辑图」）：
+                    // 面板 blurVeil 消费 LocalHazeState；宿主在根层拿到的是 appHazeState，
+                    // 其源 = 根层极光（播放页打开时已停画）+ 后退层内容箱 = **仍全亮组合的曲库页**。
+                    // 播放页自己的不透明极光属于 playerHazeState（另一个 HazeState），
+                    // 既不参与采样、也挡不住采样结果——haze 画的是「注册源的模糊」，不是
+                    // 「视觉背后」——于是面板渲染出「白霜 + 模糊后的曲库」，亮封面
+                    // （春风十里白 / 稻香金）以光斑形式穿透 8dp 霜层（真机截图圈证实证）。
+                    // 播放页打开时把宿主切到 playerHazeState：面板背后变为播放页极光 +
+                    // 已被 sheetAlpha 淡出的控制台/歌名组/歌词 rail，曲库不再进入采样；
+                    // 关闭播放页后切回 appHazeState，来源页面板的采样语义不变。
                     // 飞行期不渲染：结构性保证「飞行期无面板」（旧设计=屏内 sheet 随屏卸载）
                     if (!flight.isActive) {
-                        ModalSheetHost(modalState)
+                        CompositionLocalProvider(
+                            LocalHazeState provides if (playerOpen) playerHazeState else appHazeState,
+                        ) {
+                            ModalSheetHost(modalState)
+                        }
                     }
 
                     // 顶部提示区：IO 结果（导出/导入/备份）与播放错误共用同一个纵向栈。

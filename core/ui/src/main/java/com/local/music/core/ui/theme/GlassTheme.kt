@@ -493,9 +493,24 @@ data class GlassColors(
     //
     // 具体：hi 16%→12%、md 10%→7%、lo 7%→5%。这不是「更淡所以更弱」——
     // 浓度降低后，背后内容的色相与明度变化成为主要的层级信号，这正是玻璃该有的样子。
-    val hi: Color = Color.White.copy(alpha = 0.12f),   // 高层玻璃：底部控制座
-    val md: Color = Color.White.copy(alpha = 0.07f),   // 中层：控制台 / 卡片 / 设置组
-    val lo: Color = Color.White.copy(alpha = 0.05f),   // 低层：圆钮 / 芯片 / 卡片底
+    //
+    // ── 第四轮：整体再降约 25%（2026-11-28，用户「透明度再调高一些」）──
+    //
+    // 12% → 9% / 7% → 5% / 5% → 3.5%。为什么这一轮可以再降而不伤可读性：
+    // 上一轮之后，三个前景表面（chrome / 面板 / 下拉浮层）已全部改走 `blurVeil` 配方
+    // ——遮挡职责交给**模糊**，填充只负责定调（见 HazeGlass.veilTint 的推导）。
+    // 也就是说 hi 的浓度不再单独承担「压住背后文字」的职责，它降下去只会让玻璃更薄，
+    // 不会让透字重新可读（那是模糊核的活）。
+    //
+    // ⚠️ 但 hi 是 veilTint 的**基数**：hi 降低会让 chrome/面板/浮层的 tint 同比变淡
+    // （见 veilTint 里「白 12% × 0.09」这类注释，改这里必须同步改那里）。
+    // 这是有意的联动——它们本就该读作同一种材质。
+    //
+    // 已知代价：退化路径（无 haze / 软件渲染）下没有模糊兜底，纯靠 fill + scrim 压字。
+    // scrim 未动（chromeScrim 仍是 0.80），所以退化设备的可读性不受本轮影响。
+    val hi: Color = Color.White.copy(alpha = 0.09f),   // 高层玻璃：底部控制座
+    val md: Color = Color.White.copy(alpha = 0.05f),   // 中层：控制台 / 卡片 / 设置组
+    val lo: Color = Color.White.copy(alpha = 0.035f),  // 低层：圆钮 / 芯片 / 卡片底
     val stroke: Color = Color.White.copy(alpha = 0.28f),       // 高光描边
     val strokeSoft: Color = Color.White.copy(alpha = 0.14f),   // 常规描边
     val topLine: Color = Color.White.copy(alpha = 0.55f),      // 顶部亮线
@@ -774,11 +789,17 @@ data class GlassColors(
     companion object {
         /** 浅色令牌：玻璃改实白面板、描边与文字转近黑 */
         fun light(): GlassColors = GlassColors(
-            // 与深色档同步下调（60/48/32 → 52/40/26）：浅色玻璃此前几乎是白板，
-            // 背景的色雾完全透不出来。下调后仍是「浅色玻璃」，但能读到背后的色。
-            hi = Color.White.copy(alpha = 0.52f),
-            md = Color.White.copy(alpha = 0.40f),
-            lo = Color.White.copy(alpha = 0.26f),
+            // 与深色档同步下调（60/48/32 → 52/40/26 → 本轮 40/30/18）：
+            // 浅色玻璃此前几乎是白板，背景的色雾完全透不出来。下调后仍是「浅色玻璃」，
+            // 但能读到背后的色。
+            //
+            // 浅色端本轮降幅（52→40，约 23%）比深色端（12→9，25%）略小，原因：
+            // 浅色玻璃的白填充同时承担「把深色文字托住」的职责，压太低会让设置页的
+            // 近黑正文直接压在极光上、对比度随背景漂移。深色端不存在这个问题
+            // （白字压在深底上，填充只影响明度不影响对比方向）。
+            hi = Color.White.copy(alpha = 0.40f),
+            md = Color.White.copy(alpha = 0.30f),
+            lo = Color.White.copy(alpha = 0.18f),
             // 浅色描边反转（视觉审计 D5）：白色系描边压在白 60% 玻璃 + 近白极光上等于消失，
             // 卡片/封面失去边缘定义。改近黑低 alpha 才能在浅底上「画出」轮廓。
             stroke = Color(0xFF23232B).copy(alpha = 0.14f),

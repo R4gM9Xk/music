@@ -195,13 +195,16 @@ fun <T> SettingDropdown(
             // 间隙取 S.Gap12：它与胶囊内 padding 同档，是「这块控件自己留的缝」的量级。
             // 见 triggerHeightPx 的 KDoc —— 这里绝不能写死总高度。
             val gapPx = with(androidx.compose.ui.platform.LocalDensity.current) { S.Gap12.dp.roundToPx() }
-            val offsetY = triggerHeightPx + gapPx
             Popup(
-                // 对齐到胶囊的右下角向下偏移 40dp（胶囊高约 28dp + 12dp 间隙）：
-                // 贴着触发器长出来，而不是屏幕居中弹。Popup 的 offset 是 IntOffset（px），
-                // 所以这里用 LocalDensity 显式换算——直接传 DpOffset 编译不过。
-                alignment = Alignment.TopEnd,
-                offset = IntOffset(0, offsetY),
+                // 定位交给自定义 provider（P2 修复：浮层越界）：
+                // 旧实现恒为 `Alignment.TopEnd` + 向下偏移，不测窗口底部剩余空间，
+                // 于是靠近屏幕底部的行（外观组「动效强度」等）在小屏上弹出时，
+                // 末项会被屏幕下沿/底部 chrome 裁掉、点不到。实测 360×640dp 下
+                // 浮层底边 561 而 mini 播放条从 ~500 开始，末项副标题直接被压住。
+                popupPositionProvider = DropdownPositionProvider(
+                    gapPx = gapPx,
+                    triggerHeightPx = { triggerHeightPx },
+                ),
                 onDismissRequest = { expanded = false },
                 properties = PopupProperties(focusable = true),
             ) {
@@ -236,14 +239,92 @@ fun <T> SettingDropdown(
     }
 }
 
+/**
+ * 下拉浮层的定位器：**向下弹优先，放不下就向上翻转，两侧都不越界**。
+ *
+ * ## 为什么需要它（2026-11-27 模拟器实测复现）
+ *
+ * 旧实现是 `Alignment.TopEnd` + `IntOffset(0, triggerHeightPx + gapPx)`：永远向下、
+ * 不做任何边界判断。默认 540×1188dp 屏幕上「动效强度」的浮层末项底边 y=966，
+ * 距屏幕底还有 222dp，看不出问题；但把逻辑尺寸压到 **360×640dp** 后实测：
+ *
+ * ```
+ * 增强         @ 108,524-134,543
+ * 过渡更绵长     @ 108,545-206,561   ← 底边 561
+ * ```
+ *
+ * 而同一屏幕上 **mini 播放条从 y≈500 开始、导航栏在 585-601** —— 浮层末项
+ * 直接被底部 chrome 压住，用户点不到；浮层整体还盖到了 Chrome 之上。
+ * 小屏手机（或大字体把行高撑高）上这是「下拉里最后一项选不了」的硬故障。
+ *
+ * ## 定位规则
+ *
+ * 1. 水平：右边缘对齐触发器右边缘（与旧 `TopEnd` 视觉一致），再夹到窗口内。
+ * 2. 垂直：优先放在触发器**下方**（`anchorBottom + gap`）。
+ * 3. 下方放不下（`y + height > windowBottom`）且上方空间更充裕 → 翻转到触发器**上方**
+ *    （`anchorTop - gap - height`）。
+ * 4. 仍然越界（浮层比可用空间还高）→ 夹进窗口，至少保证顶边可见、可滚动到末项。
+ *
+ * 为什么用 `PopupPositionProvider` 而不是 `Popup(alignment/offset)`：只有 provider
+ * 能同时拿到**弹出内容的实测尺寸**（`contentSize`）与**窗口可用区域**（`windowSize`），
+ * 而「放不放得下」本质上就是这两者的比较 —— 用 alignment 时内容尺寸对调用方不可见，
+ * 只能靠猜（写死一个高度 = 双源漂移，本仓已登记多起同型缺陷）。
+ *
+ * @param gapPx 触发器与浮层之间的呼吸间隙（与触发器内 padding 同档）
+ * @param triggerHeightPx 触发器实测高度；首帧为 0 时退回「只用 gap」，
+ *   不会因为读不到高度而把浮层压在触发器身上
+ */
+private class DropdownPositionProvider(
+    private val gapPx: Int,
+    private val triggerHeightPx: () -> Int,
+) : androidx.compose.ui.window.PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: androidx.compose.ui.unit.IntRect,
+        windowSize: androidx.compose.ui.unit.IntSize,
+        layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+        popupContentSize: androidx.compose.ui.unit.IntSize,
+    ): androidx.compose.ui.unit.IntOffset {
+        val margin = gapPx
+        // 水平：右边缘与触发器右边缘对齐（旧的 TopEnd 语义），再夹进窗口
+        val maxX = (windowSize.width - popupContentSize.width - margin).coerceAtLeast(margin)
+        val x = (anchorBounds.right - popupContentSize.width).coerceIn(margin, maxX)
+
+        // 触发器底边：优先用实测高度，读不到时退回 anchorBounds（布局坐标即真实高度）
+        val triggerBottom = if (triggerHeightPx() > 0) {
+            anchorBounds.top + triggerHeightPx()
+        } else {
+            anchorBounds.bottom
+        }
+        val belowY = triggerBottom + gapPx
+        val belowFits = belowY + popupContentSize.height <= windowSize.height - margin
+
+        val y = if (belowFits) {
+            belowY
+        } else {
+            // 下方放不下：比较上下可用空间，选更宽的一侧
+            val spaceAbove = anchorBounds.top - gapPx - margin
+            val spaceBelow = windowSize.height - margin - belowY
+            if (spaceAbove >= popupContentSize.height || spaceAbove > spaceBelow) {
+                // 向上翻转：浮层底边贴在触发器上沿之上
+                anchorBounds.top - gapPx - popupContentSize.height
+            } else {
+                belowY
+            }
+        }.coerceIn(
+            margin,
+            (windowSize.height - popupContentSize.height - margin)
+                .coerceAtLeast(margin),
+        )
+        return androidx.compose.ui.unit.IntOffset(x, y)
+    }
+}
+
 /** 下拉项：显示文本 + 可选副标题 + 载荷 */
 data class DropdownOption<T>(
     val label: String,
     val subtitle: String? = null,
     val payload: T,
-)
-
-/**
+)/**
  * 下拉列表本体：玻璃容器 + 逐项（选中项带对勾）。
  *
  * ## 宽度：必须同时给上下界，只给 min 会撑满全屏（真机/模拟器实测踩到）

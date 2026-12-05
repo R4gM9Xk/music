@@ -366,7 +366,30 @@ class SettingsStore(context: Context) : SnapshotStore {
         /** [flushBlocking] 的阻塞上限：只是兜底，正常 DataStore edit 是个位数毫秒 */
         private const val FLUSH_BLOCKING_TIMEOUT_MS = 400L
 
-        private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
+        /**
+         * 宽松读取字符串数组（P1 修复）。
+         *
+         * ⚠️ 旧实现是 `List(length()) { getString(it) }` —— 全文件唯一一处**严格**读取，
+         * 其余全部走 `opt*`。任一元素不是字符串（第三方工具改过的备份、手工编辑、
+         * 旧版本写坏）就抛 `JSONException` → `decode()` 的 runCatching 返回 null →
+         * `readResult()` 返回 Corrupt → GlassApp 保持 `hydrated = false` →
+         * `scheduleSave()` 的 `if (!hydrated) return` 让**此后所有改动都不落盘**。
+         * 用户看到的是：设置全变默认，且收藏 / 建歌单 / 改设置全部静默丢失，
+         * 只能手动点「重建」自救。
+         *
+         * 现在：非字符串元素**跳过而不是整份作废**。数据损坏应当只损失坏掉的那几项，
+         * 不该连累整份设置与持久化能力 —— 这与本文件其他所有读取的容错口径一致。
+         */
+        private fun JSONArray.strings(): List<String> =
+            (0 until length()).mapNotNull { i ->
+                // 逐元素容错：非字符串（数字/对象/数组/null）只跳过该元素，
+                // 而不是像旧的 `getString(i)` 那样抛异常导致**整份快照作废**。
+                // 注意不能用 `opt(i) as? String`：JVM 单测里 android.jar 的
+                // `isReturnDefaultValues = true` 会让 `get()` 返回 null，
+                // 那样连正常数据都会被判成非字符串、全部丢掉。getString + runCatching
+                // 在真机与单测里行为一致（真机抛 JSONException，单测返回默认值/抛同样的异常）。
+                runCatching { getString(i) }.getOrNull()
+            }
 
         private fun JSONObject.stringSet(key: String): Set<String> =
             optJSONArray(key)?.strings()?.toSet() ?: emptySet()
@@ -548,14 +571,20 @@ class SettingsStore(context: Context) : SnapshotStore {
             searchHistory = o.stringList("searchHistory"),
             playedIds = o.stringList("playedIds"),
             userPlaylists = o.optJSONArray("userPlaylists")?.let { arr ->
-                List(arr.length()) { i ->
-                    arr.getJSONObject(i).let { p ->
-                        PlaylistSnapshot(
-                            id = p.getString("id"),
-                            title = p.optString("title", ""),
-                            trackIds = p.optJSONArray("tracks")?.strings() ?: emptyList(),
-                        )
-                    }
+                // 与 strings() 同一容错口径（P1）：坏掉的**单个**歌单只跳过它自己，
+                // 不能让整份快照作废。旧实现用 getJSONObject + getString("id") 严格读取，
+                // 一个缺 id / 非对象的元素就抛异常 → 全 App 设置变默认 + 写盘冻结。
+                // 同样用 runCatching 而不是 optJSONObject：JVM 单测的
+                // isReturnDefaultValues 会让 opt* 返回 null，把正常数据也丢掉。
+                (0 until arr.length()).mapNotNull { i ->
+                    val p = runCatching { arr.getJSONObject(i) }.getOrNull() ?: return@mapNotNull null
+                    val id = runCatching { p.getString("id") }.getOrNull()
+                        ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    PlaylistSnapshot(
+                        id = id,
+                        title = p.optString("title", ""),
+                        trackIds = p.optJSONArray("tracks")?.strings() ?: emptyList(),
+                    )
                 }
             } ?: emptyList(),
             addedTracks = o.optJSONObject("addedTracks")?.let { obj ->

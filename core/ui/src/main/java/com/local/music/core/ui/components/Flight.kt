@@ -249,8 +249,23 @@ class PlayerFlight(private val scope: CoroutineScope) {
     fun playerSharedAlpha(): Float = when (phase) {
         Phase.Idle -> 1f
         Phase.Entering -> if (!started) 0f else playerCoincidence()
-        else -> playerCoincidence()
+        // Exiting：改用 **t 基交接窗**（2026-11-29 缺陷「退出起点跳变」，118fps 录屏实证）。
+        // 几何重合窗（0.04 ≈ 24px）在快起缓动下 1~2 帧内被穿过：真身 alpha 从 1 瞬间归 0、
+        // 替身已在路径 ~9% 处（实测 84px）凭空接位——手递手压缩成一次硬切。
+        // 进入侧不动：慢收缓动天然把同一 24px 窗拉长成十几帧，录屏验证干净。
+        else -> exitPlayerHandoff()
     }
+
+    /**
+     * 退出侧播放页端的交接 ramp：1 = 真身全显（替身隐），0 = 真身全隐（替身接管）。
+     *
+     * 窗口取 t ∈ [0.85, 0.97]（t: 1=播放页端 0=迷你条端）：快起缓动（Curve 初始斜率
+     * ≈2.25×均速）下前 3% 路径替身几乎不可见，交接在路径 15%（≈150px，封面仍重叠
+     * ≥75%）内完成——真身与替身互补淡变，空间偏移尚小时已换手，无「双影像」也无硬切。
+     * 只在绘制期/布局期 lambda 中调用（读 displayT）。
+     */
+    fun exitPlayerHandoff(): Float =
+        ((displayT() - EXIT_HANDOFF_T0) / (EXIT_HANDOFF_T1 - EXIT_HANDOFF_T0)).coerceIn(0f, 1f)
 
     /**
      * 播放页控制台**共享子元素**（歌名/歌者/播放/下一首）的透明度：进入期与 [playerSharedAlpha]
@@ -452,6 +467,12 @@ class PlayerFlight(private val scope: CoroutineScope) {
         val gen = ++generation
         exitJob = scope.launch {
             t.snapTo(1f)
+            // **多等一帧再解除 exitSnapPending**（2026-11-29 首帧防线失效修正）：
+            // 协程在本帧的 frame tick 内恢复；若立刻清标记，本帧组合读到的已是起跑的 t——
+            // 「强制 1」从未换来任何一个静止帧（录屏实证：退出第 1 帧替身已在路径 84px 处）。
+            // 等一帧保证替身以 t=1（与真身逐像素同形）渲染至少一帧，交接从重合点起步。
+            // 中止安全：withFrameNanos 可取消，忙时中止的 cancelJobs 会连本协程一起取消。
+            withFrameNanos { }
             exitSnapPending = false // snap 落地：替身几何恢复读真实 t
             val flip = launch {
                 snapshotFlow { t.value }.first { it <= 0.15f }
@@ -605,6 +626,14 @@ private const val MINI_PRESS_SCALE = 0.97f
  * 淡变期间的空间错位低于可辨阈值 → 单影；过大则重影回归，过小则淡变在慢尾里拖得过长。
  */
 private const val COINCIDE_FRACTION = 0.04f
+
+/**
+ * 退出侧播放页端交接窗的 t 边界（[PlayerFlight.exitPlayerHandoff]）。
+ * 0.97 之前替身几乎不可见（真身逐像素主导）；0.85 处交接完成——对应路径前 15%，
+ * 快起缓动下约 5~7 帧，几何偏移 ≤150px 时两份图像重叠 ≥75%，交叉淡变不产生可辨重影。
+ */
+private const val EXIT_HANDOFF_T0 = 0.85f
+private const val EXIT_HANDOFF_T1 = 0.97f
 
 /**
  * 自带 GlassChrome 的非 tab 屏：进入飞行时屏内真导航胶囊自己在淡出，

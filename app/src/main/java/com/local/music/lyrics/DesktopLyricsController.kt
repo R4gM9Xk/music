@@ -111,6 +111,19 @@ class DesktopLyricsController(private val appContext: Context) {
         override fun run() {
             val view = lyricView
             if (view != null) {
+                // ── 先检测曲目路径是否变了，再算文本（P2 修复）──
+                //
+                // 旧实现把这段放在 tick 的**末尾**：先 `currentLineText(posSec)` 用旧
+                // `lines` 算出文本、启动淡出动画，之后才发现路径变了并 reloadLyrics。
+                // 于是切歌后第一帧渲染的是**上一首的歌词行**（实测：已切到「珠玉/单依纯」，
+                // 悬浮窗仍显示「词：李聪」），要等下一 tick（250ms）才换上新词。
+                //
+                // 正常切歌走 onTrackChanged → reloadLyrics（同步），不受影响；但「路径被外部
+                // 改变、没有 transition 回调」那条路（跨设备续播、引擎重建）只有这里能发现。
+                // 把它提到最前，文本与曲目就永远同源。
+                val path = currentTrackPathProvider()
+                if (path != loadedPath) reloadLyrics(path)
+
                 val posSec = positionMsProvider() / 1000f
                 val text = currentLineText(posSec)
                 // **lastText 只在文字真的写进 View 之后才更新**（见下方 endAction）。
@@ -161,9 +174,8 @@ class DesktopLyricsController(private val appContext: Context) {
                         }
                     }.start()
                 }
-                // 路径被外部改变（引擎重建等）：重读一次，保证歌词跟得上曲目
-                val path = currentTrackPathProvider()
-                if (path != loadedPath) reloadLyrics(path)
+                // 路径检测已提前到 tick 开头（见那里的 P2 说明）：放在末尾会让切歌后的
+                // 第一帧用旧 lines 渲染上一首的歌词。
             }
             mainHandler.postDelayed(this, REFRESH_INTERVAL_MS)
         }

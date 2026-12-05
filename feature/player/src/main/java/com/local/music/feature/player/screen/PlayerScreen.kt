@@ -168,8 +168,10 @@ import kotlin.math.roundToInt
  * 1. **替身的字号/行高插值**要把终点改成新真身（歌名 16sp→**20sp Bold**、行高 22→26），
  *    否则落地那一刻替身字比真身瘦一圈（见 FlightLabel 的 sizeFrom/sizeTo/lineFrom/lineTo）；
  * 2. **透明度曲线**：歌名原先在卡内，退出时靠卡的 `playerSharedAlpha` 一起渐出；出卡后
- *    它不再是卡的子节点，必须**自己**用 `sharedAlpha`（= playerSharedAlpha × sheetAlpha），
+ *    它不再是卡的子节点，必须**自己**用 `sharedAlpha`（= playerSharedAlpha），
  *    否则退出飞行时歌名会一直亮到播放页离场（比别的元素晚 300ms 硬消失）。
+ *    注：`sharedAlpha` 曾额外乘过 `sheetAlpha`（面板让位曲线），2026-11-29 已撤掉——
+ *    控制台整组现在留在原处被面板玻璃糊成柔光，见 [PlayerConsole] 调用点的 KDoc。
  */
 @Composable
 fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
@@ -275,6 +277,10 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                     event = awaitPointerEvent()
                 }
                 var totalDx = 0f
+                // 纵向位移同样累计（P2 修复：手势需要「横向主导」判定）。
+                // 旧实现只看 totalDx，于是「以纵向为主、横向漂移 ≥24dp」的拖动
+                // 会被判成 seek —— 用户在封面上上下滑动时意外跳 ±10 秒。
+                var totalDy = 0f
                 var sawMultiTouch = event.changes.count { it.pressed } > 1
 
                 // 追踪到全部松手为止
@@ -295,6 +301,7 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                     // 实际上只要 24dp 就触发）。
                     pressed.firstOrNull()?.let { active ->
                         totalDx += active.position.x - active.previousPosition.x
+                        totalDy += active.position.y - active.previousPosition.y
                     }
                     if (pressed.isEmpty()) break
                 }
@@ -319,18 +326,35 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                     //
                     // 方向语义：向右滑 = 前进（+10s），向左滑 = 后退（-10s）。
                     // 这是媒体播放器的通用约定（时间轴从左到右推进，手指顺着它拖 = 往前走）。
-                    when {
-                        totalDx <= -seekThreshold -> {
-                            state.seekBy(-SEEK_STEP_SEC)
-                            seekHint = "-${SEEK_STEP_SEC.toInt()}s"
-                            seekHintVisible = true
-                            seekHintToken++
-                        }
-                        totalDx >= seekThreshold -> {
-                            state.seekBy(SEEK_STEP_SEC)
-                            seekHint = "+${SEEK_STEP_SEC.toInt()}s"
-                            seekHintVisible = true
-                            seekHintToken++
+                    //
+                    // **必须横向主导**（P2 修复）：|dx| > |dy| 才认作 seek。
+                    // 旧实现只看 totalDx，于是以纵向为主的拖动（在封面上上下滑）只要横向
+                    // 漂移过阈值就跳 ±10 秒 —— 用户根本没想 seek。
+                    // 双指切模式那条路径不加速度判定：它本来就是「双指横扫」的专属手势。
+                    if (kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) {
+                        when {
+                            totalDx <= -seekThreshold -> {
+                                // 用返回的**钳位后目标**算提示（P2 修复）：
+                                // AppState.seekBy 的 KDoc 明确说返回值「供 UI 显示
+                                // -10s/+10s 反馈时使用」，而旧实现丢弃它、无条件写死
+                                // ±SEEK_STEP。于是 0:03 时向左滑仍显示「-10s」，
+                                // 实际只退了 3 秒 —— 提示与事实不符。
+                                // 注意 seekBy 返回的是**绝对目标秒数**，不是增量，
+                                // 所以要减 before 才是「实际移动了多少」。
+                                // roundToInt 而不是 toInt：-9.7 截断会显示 -9。
+                                val before = state.progressSec
+                                val moved = (state.seekBy(-SEEK_STEP_SEC) - before).roundToInt()
+                                seekHint = if (moved >= 0) "+${moved}s" else "${moved}s"
+                                seekHintVisible = true
+                                seekHintToken++
+                            }
+                            totalDx >= seekThreshold -> {
+                                val before = state.progressSec
+                                val moved = (state.seekBy(SEEK_STEP_SEC) - before).roundToInt()
+                                seekHint = if (moved >= 0) "+${moved}s" else "${moved}s"
+                                seekHintVisible = true
+                                seekHintToken++
+                            }
                         }
                     }
                 }
@@ -387,6 +411,23 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
             // 这正是 P2-⑤「封面塌缩成小圆 + 下半屏留白」的病灶，改尺寸公式治不了，
             // 必须让舞台拿到**整列高度**。四个内容块抽成局部 composable 共用，
             // 避免两套布局重复维护（共享元素 flight 的 key 也天然一致）。
+
+            // ── 面板开合：不再有「让位曲线」（2026-11-29 定稿）──
+            //
+            // 这里原先有一条 `sheetAlpha`（面板打开 → 1→0 的 360ms 曲线），用来让
+            // 控制台 / 歌名组 / 歌词 rail 在面板滑出时整体淡出。三轮真机验证后**全部撤掉**：
+            //
+            // 1. rail 是 `fillMaxSize`，面板只盖下 ~65%，乘上去会让面板**上方**的歌词一起消失；
+            // 2. 控制台是播放页的视觉主体，一淡出，面板背后只剩平滑极光 → 玻璃无内容可糊
+            //    → 面板读作不透明实板；
+            // 3. 用户明确要求「把下面的控制台留在播放队列后」。
+            //
+            // 现在三处（歌词 / 封面 / 控制台）**都留在原处**，可读性交给
+            // `BlurVeilKind.Panel` 的模糊半径（现为 4dp）——「靠模糊挡字、不靠遮罩/清空」
+            // 是这套玻璃自始既定的前提，`sheetAlpha` 与它正面冲突。
+            //
+            // 如果将来又要「面板打开时让某块内容让位」，请先读
+            // docs/2026-11-29-queue-sheet-wrong-haze-world.md 的「教训」一节。
 
             val topBarBlock: @Composable () -> Unit = {
                     Row(
@@ -627,6 +668,22 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                         // 歌词 rail：常驻组合（P3-15）；显隐/淡入淡出都在绘制期读 modeT，
                         // 不再有 modeT>0 的组合期分支。
                         // onSelect 门控 showLyrics：封面模式下 rail alpha=0 仍驻组合，不可见行不得响应点击
+                        //
+                        // ⚠️ **不接 sheetAlpha**（2026-11-29 第二次修正，实测回归）：
+                        //
+                        // 上一版给 rail 接了 `* sheetAlpha`，理由是「面板里那几行歌词仍然可读」。
+                        // 真机实测证明这条判断是错的，代价有两个，且都是用户一眼可见的：
+                        //   ① **歌词整条消失**：rail 是 `fillMaxSize`，而面板只盖住屏幕下 ~65%。
+                        //      乘上 sheetAlpha 后，面板**上方**那 35% 本该正常显示的歌词也一起淡到 0。
+                        //   ② **玻璃变成实板**：玻璃的「透」来自「背后有东西被糊成光晕」。
+                        //      把背后的大字淡掉之后，面板背后只剩近乎纯色的暗极光 → 没有内容可糊
+                        //      → 面板读作一块不透明深色板。这正是本文件封面那段注释里写过的结论：
+                        //      「若封面也淡出，玻璃背后只剩近乎纯色的暗极光，面板读作实板。」
+                        //      同一条道理对 rail 完全成立——上一版只把它用在封面上，漏了 rail。
+                        //
+                        // 所以正确的取舍是：**让歌词留在原处被玻璃糊成柔光**，而不是让它让位。
+                        // 可读性由 `BlurVeilKind.Panel` 的模糊半径负责（那是它存在的理由），
+                        // 不靠把内容删掉——「靠模糊挡字、不靠遮罩/清空」是这套玻璃的既定前提。
                         if (lyrics != null) {
                             LyricRail(
                                 lines = lyrics,
@@ -682,6 +739,13 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                                 .trackFlight(FlightKeys.PlayerCover)
                                 .graphicsLayer {
                                     val f = flight
+                                    // **封面不接 sheetAlpha（2026-11-29 定稿，刻意为之）**：
+                                    // 队列等底部面板打开时，被盖住的**文字类**内容（控制台/歌名组/
+                                    // 歌词 rail）必须让位淡出——可读文字隔着玻璃是「显示错误」；
+                                    // 但封面是**图像**：面板采样本屏（playerHaze）后，它被霜层糊成
+                                    // 一团柔和光晕，正是玻璃「透」的观感来源（Apple Music 同款）。
+                                    // 若封面也淡出，玻璃背后只剩近乎纯色的暗极光，面板读作实板。
+                                    // 真机验证：左列「曲库封面光斑」缺陷随世界切换消失，封面光晕保留。
                                     alpha = if (f != null &&
                                         f.phase == PlayerFlight.Phase.Exiting &&
                                         f.visualMode == PlayerFlight.VisualMode.Lyrics
@@ -805,21 +869,24 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
             //    出卡，但它们**依然是共享真身**（key 不变、语义不变），只是换了父节点。
             //  - **非共享**（原地 softAlpha 淡入淡出）：收藏 / 队列 / 进度 / 时间 / 上一首 /
             //    播放模式钮。它们没有对应替身，飞行期只让自己消失/出现。
-            //    底部面板打开时控制台整体让位：读全局 ModalState（含退场期，与 GlassApp 对
-            //    Chrome 的门控同源）——面板滑出全程保持隐藏，退场时长到 content 清空后才复位
-            val sheetOpen = modal.isOpen
-            // 面板开合走 360ms 淡出/淡入（P3-63——if 硬切会让控制台在面板滑出的第一帧瞬时消失、
-            // 回来时又瞬间闪现）；两个 lambdas 只在 graphicsLayer 内调用，绘制期读，不产生逐帧重组
-            val sheetAlpha by animateFloatAsState(
-                targetValue = if (sheetOpen) 0f else 1f,
-                animationSpec = GlassMotion.tweenPage(),
-                label = "sheetAlpha",
-            )
-            val sharedAlpha = { (flight?.playerSharedAlpha() ?: 1f) * sheetAlpha }
+            //
+            // ⚠️ **控制台不接 sheetAlpha（2026-11-29 定稿，用户要求）**：
+            // 旧实现让控制台随底部面板打开而整体淡出（`* sheetAlpha`），理由是「别让面板
+            // 背后有可读的字」。真机上这条取舍是错的——控制台（歌名组 + 玻璃控制台 + 进度 +
+            // 主控键）是播放页**视觉主体**，它一淡出，面板背后就只剩一片平滑极光，
+            // 玻璃没有内容可糊 → 面板读作不透明实板（同 [LyricRail] 与封面那两处的结论）。
+            //
+            // 现在的口径：**控制台留在原处，被面板的玻璃糊成柔光**。面板只盖住屏幕下 ~65%，
+            // 控制台上半部分（歌名组）本来就在面板之上、应当完整可见；下半部分
+            // （进度条/主控键）被玻璃压住后呈柔光，这正是「玻璃透出背后内容」的来源。
+            //
+            // 与 [LyricRail] / 封面保持一致：三处都**不接** sheetAlpha。
+            // `sheetAlpha` 仍保留给「飞行期让位」等真正需要的场合（见其声明处）。
+            val sharedAlpha = { flight?.playerSharedAlpha() ?: 1f }
             // 共享子元素（歌名/歌者/播放/下一首）：退出期根层已按 12% 窗渐出，子元素若再乘
             // 同一系数会平方衰减（中点 0.25），交叉淡化亮度凹陷加深——退出期恒 1 交给根层
-            val sharedInnerAlpha = { (flight?.playerSharedInnerAlpha() ?: 1f) * sheetAlpha }
-            val softAlpha = { (flight?.softAlpha() ?: 1f) * sheetAlpha }
+            val sharedInnerAlpha = { flight?.playerSharedInnerAlpha() ?: 1f }
+            val softAlpha = { flight?.softAlpha() ?: 1f }
 
             // ── 播放模式标签（1.2s 后消失）──
             //
@@ -903,7 +970,7 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                         Modifier
                             .weight(1f)
                             // 整组共用一个 alpha 门控，且取的是**共享真身**曲线 sharedAlpha
-                            // （playerSharedAlpha × sheetAlpha）——这条不能省，原因见文件头
+                            // （playerSharedAlpha）——这条不能省，原因见文件头
                             // KDoc 第 2 点：出卡后它不再是玻璃卡的子节点，卡的渐隐不再顺带
                             // 带走它，必须自己挂同一根曲线，否则收起飞行时歌名会比别的东西
                             // 晚消失近 300ms。
@@ -1254,19 +1321,36 @@ fun PlayerScreen(state: AppState, modifier: Modifier = Modifier) {
                     }
                 }
             } else {
-                Box(Modifier.weight(1f).hazeSource(playerHaze)) {
-                    Column(Modifier.fillMaxSize()) {
+                // ⚠️ **hazeSource 覆盖范围必须包含「歌名组 + 控制台」**（2026-11-29 修正）。
+                //
+                // 旧结构是 `Box(weight(1f).hazeSource(playerHaze)) { Column { topBar; stage } }`
+                // ——只有舞台在源内，`titleBlock()` / `consoleBlock()` 是它的**兄弟**、落在源外。
+                // haze 的语义是「模糊注册源的图层」，于是：
+                //   - 歌词（源内）能被队列面板糊出来 ✓
+                //   - 歌名组 / 控制台（源外）**根本不参与采样** ✗
+                // 这正是用户「歌词下面的控制台和歌曲信息还是看不到」的根因。
+                //
+                // **不是半径问题**：2dp 那轮歌词已清楚到可读，控制台却依然不见。
+                // 调半径只能改「源里已有的东西」糊得多开，永远糊不出源外的内容。
+                //
+                // ## 为什么把源挂在 Column 上、而不是把控制台塞进原来的 Box
+                // `stageBlock` 自身带 `.weight(1f)`，它必须是**这个 Column 的直接子节点**
+                // 才能吃到剩余高度。若为扩大源范围而多包一层 Box，weight 会失效、
+                // 舞台塌成内容高度（封面被压扁）。所以这里改成「外层 Box 只负责 weight，
+                // 内层 Column 承担 hazeSource」——层级不变、weight 归属不变，
+                // 只是把登记范围从「舞台」扩到「整列」。
+                //
+                // 竖屏顺序：舞台（weight 1f 吃剩余）→ 歌名组（固定高）→ 控制台（固定高）→ 提示行。
+                Box(Modifier.weight(1f)) {
+                    Column(Modifier.fillMaxSize().hazeSource(playerHaze)) {
                         topBarBlock()
                         stageBlock()
+                        // 歌名组与控制台跟着进源：面板打开时它们才会出现在玻璃背后。
+                        titleBlock()
+                        consoleBlock()
+                        hintBlock()
                     }
                 }
-                // 竖屏顺序：舞台（weight 1f 吃剩余）→ 歌名组（固定高）→ 控制台（固定高）→ 提示行。
-                // 封面放大靠的就是「歌名组与控制台都是固定高、舞台吃剩下的一切」这条结构：
-                // 控制台从 202dp 收到 152dp、歌名组只占约 62dp（26+16 文字 + 上下 12 留白），
-                // 省下的高度**全部**自动流进舞台，无需再动任何尺寸公式。
-                titleBlock()
-                consoleBlock()
-                hintBlock()
             }
         }
     }

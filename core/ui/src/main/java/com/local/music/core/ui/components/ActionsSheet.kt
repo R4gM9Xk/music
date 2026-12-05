@@ -637,6 +637,7 @@ fun AddSongsSheet(
 ) {
     var query by remember { mutableStateOf("") }
     val selected = remember { mutableStateListOf<String>() }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     // 自守的重置：面板每次关闭即清空搜索词与选中集。
     // 原先只在 KDoc 里声明「每次打开都是新组合，天然重置」——那依赖调用方必须经 modal.show
     // （宿主销毁 content 才会重建状态）。组件契约不该寄托在调用方式上：将来任何「常驻组合」
@@ -655,13 +656,25 @@ fun AddSongsSheet(
     val all = remember(state.library, state.songSort, state.scanFilterShort) { state.sortedSongs() }
     val songs = remember(all, query) {
         val q = query.trim()
-        if (q.isEmpty()) all else all.filter { it.title.contains(q, true) || it.artist.contains(q, true) }
+        // 按 id 去重（P1 修复）：LazyColumn 的 key 必须唯一，重复 id 会在组合期直接抛
+        // IllegalArgumentException（Key "…" was already used），整个「添加歌曲」面板打不开。
+        // 全仓其他列表都做了这一步（LibraryScreen / SearchScreen / PlaylistDetailScreen），
+        // 且各自注释都点名了这个崩溃；这里是唯一漏掉的。id = "f" + 绝对路径，
+        // 理论上唯一，但 MediaStore 返回重复路径时会撞上——不能只让别的屏自保。
+        val base = all.distinctBy { it.id }
+        if (q.isEmpty()) base else base.filter { it.title.contains(q, true) || it.artist.contains(q, true) }
     }
     GlassSheet(visible = visible, onDismiss = onDismiss, title = "添加歌曲") {
         GlassTextField(
             value = query,
             onValueChange = { query = it },
             hint = "搜索歌曲或艺术家",
+            // 键盘搜索键必须有用（P2 修复）：Field 默认 imeAction = Search，而
+            // KeyboardActions 只在 onSearch != null 时接线 —— 不传就是死键：
+            // 键盘右下角显示放大镜、按下去毫无反应且键盘不收起。
+            // 这里是全 App 唯一「本身就是一个搜索框」的面板，死键恰好落在最该工作的地方。
+            // 过滤已随输入实时生效（见上面 songs 的 remember），所以这里只需收键盘。
+            onSearch = { keyboard?.hide() },
         )
         Spacer(Modifier.height(S.Gap12.dp))
         if (songs.isEmpty()) {

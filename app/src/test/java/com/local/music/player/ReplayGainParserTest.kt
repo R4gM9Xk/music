@@ -56,19 +56,26 @@ class ReplayGainParserTest {
     @Test
     fun `超出合理范围的增益被钳制`() {
         // 防的是脏标签（有人把 1000 写进 gain）把用户耳朵炸了。
-        // 阈值是 ±24000 mB = ±240 dB。注意换算：mB = dB × 100，
-        // 所以 ±300 dB = ±30000 mB 才真正越界（±100 dB 只到 10000 mB，仍在合法区内）。
-        assertEquals(24_000, ReplayGainParser.parseGainValue("+300 dB"))
-        assertEquals(-24_000, ReplayGainParser.parseGainValue("-300 dB"))
+        // 阈值是 **±2400 mB = ±24 dB**（换算：mB = dB × 100）。
+        // 旧实现把常量写成 ±24_000（= ±240 dB，宽了 10 倍），并把这个错值写进了断言，
+        // 于是「钳位」实际上从未生效——这里连同常量一起修正。
+        assertEquals(2_400, ReplayGainParser.parseGainValue("+300 dB"))
+        assertEquals(-2_400, ReplayGainParser.parseGainValue("-300 dB"))
+        // 只超一点也必须被钳住：证明边界就在 24 dB，而不是 240 dB
+        assertEquals(2_400, ReplayGainParser.parseGainValue("+25 dB"))
+        assertEquals(-2_400, ReplayGainParser.parseGainValue("-25 dB"))
     }
 
     @Test
     fun `边界值本身不被钳制`() {
-        // -240 dB 恰好等于下限：应原样得到 **-24000** mB（负号不能丢），不能被钳成别的值。
+        // ±24 dB 恰好等于边界：应原样得到 ±2400 mB（负号不能丢），不能被钳成别的值。
         // （顺带钉住单位换算：24 dB == 2400 mB，这是最容易被 mB/dB 混淆搞错的一处。）
-        assertEquals(-24_000, ReplayGainParser.parseGainValue("-240 dB"))
-        assertEquals(24_000, ReplayGainParser.parseGainValue("+240 dB"))
+        assertEquals(-2_400, ReplayGainParser.parseGainValue("-24 dB"))
+        assertEquals(2_400, ReplayGainParser.parseGainValue("+24 dB"))
         assertEquals(2_400, ReplayGainParser.parseGainValue("+24.00 dB"))
+        // 正常范围内的值原样通过（不被边界误伤）
+        assertEquals(1_500, ReplayGainParser.parseGainValue("+15 dB"))
+        assertEquals(-723, ReplayGainParser.parseGainValue("-7.23 dB"))
     }
 
     @Test

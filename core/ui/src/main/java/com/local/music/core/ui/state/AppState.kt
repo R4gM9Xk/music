@@ -574,6 +574,13 @@ class AppState(
         // 为什么不用 JSON：这份快照只活在 rememberSaveable 里，解析器越简单越不容易
         // 在「某一项解析失败」时整份作废（见 restoreNavigationState 的容错口径）。
         detailStack.joinToString("\u0002") { "${it.target.kind.name}\u0001${it.target.id}\u0001${it.origin.name}" },
+        // 设置页分组（P2 修复）：null → 空串表示「在设置首页」；与「槽位缺失」区分开，
+        // 见 restoreNavigationState 的解析口径。
+        settingsGroup ?: "",
+        settingsReturnGroup ?: "",
+        // 搜索页滚动位置 + 专辑展开态：同样是「重建后不该丢的导航态」
+        searchScrollIndex.toString(),
+        searchAlbumsExpanded.toString(),
     )
 
     /**
@@ -611,6 +618,15 @@ class AppState(
             // 帧数必须与原文一致，否则说明有帧解析失败 → 整栈作废
             if (parsed.size == encoded.split("\u0002").size) detailStack = parsed
         }
+        // 设置页分组（P2 修复）：改系统字号/显示大小会重建 Activity，而旧快照漏了这两个字段，
+        // 于是用户停在「设置 → 外观」深处改字号 → 回来后设置页被弹回首页。
+        // 空串表示「在设置首页」（没有打开的分组），null 表示该槽位缺失（旧版本），
+        // 两种都要与「解析失败」区分开：缺失时保留现有值，空串时如实回到首页。
+        saved.getOrNull(11)?.let { settingsGroup = it.ifEmpty { null } }
+        saved.getOrNull(12)?.let { settingsReturnGroup = it.ifEmpty { null } }
+        // 搜索滚动位置与专辑展开态（同一类问题：搜索页深处改字号后回到顶部/专辑区收起）。
+        saved.getOrNull(13)?.toIntOrNull()?.let { searchScrollIndex = it.coerceAtLeast(0) }
+        saved.getOrNull(14)?.toBooleanStrictOrNull()?.let { searchAlbumsExpanded = it }
         // 恢复到播放页时 playerOrigin 必须是个「能退出去」的页：历史上它是 Player 的坏数据
         // 会让 closePlayer 原地打转。还原时兜一刀，代价为零。
         if (playerOrigin == GlassScreen.Player) playerOrigin = GlassScreen.Library
@@ -2246,6 +2262,15 @@ class AppState(
             return
         }
         val index = found
+        // **手动点歌 = 用户还想继续听**（P1 修复）：服务端在**任意** mediaItemTransition
+        // 上都会消费掉「播完当前首」旗标（MusicPlaybackService 的 stopAfterCurrent 分支），
+        // 而 playSong 是「从队列面板 / 详情页 / 搜索结果直接点一首」的入口 —— 它也必然
+        // 触发一次 transition。旧实现只让 next()/prev() 清回显，于是从列表点歌后
+        // 面板继续显示「播完当前首 · 已开启」，实际旗标早已被消费：音乐整夜不停。
+        // 更糟的是这个陈旧的 -1 会被 snapshot() 写进快照，下次 restore() 据此
+        // 置 sleepTimerNeedsCancel，反过来撤销用户新设的定时。
+        // 语义与 next()/prev() 一致：手动切歌即放弃播完档。
+        cancelOneShotSleepTimer()
         if (!queueChanged && index == queueIndex && song.mediaUri != null && engineLoadedUri == song.mediaUri) {
             // 同曲已装载且队列未变：不重载，只补同步循环/随机等模式并确保播放
             engine?.let { syncEngineModes(it) }
@@ -2539,6 +2564,14 @@ class AppState(
         engine?.setSleepTimer(modeMinutes)
         sleepTimerMode = modeMinutes
         sleepTimerDeadlineMs = if (modeMinutes > 0) clock() + modeMinutes * 60_000L else 0L
+        // **必须先清掉「需要撤销孤儿播完档」的标记**（P1 修复）：
+        // 该标记表达的是「服务端可能还挂着上一轮的播完档，下次 syncEngineModes 发一次 0 收掉它」。
+        // 而 sleepTimerMinutesForEngine() 是**先看标记、后看 mode** 的（否则撤不掉孤儿旗标），
+        // 于是标记若残留，用户刚设的分钟档会被下一次 syncEngineModes 判成「应下发 0」而撤销：
+        // 服务端起好的倒计时协程被 0 冲掉，面板却还在照常倒数 —— 定时静默失效。
+        // 用户此刻主动设了新定时，说明他要的是这个新定时，孤儿旗标顺带作废即可
+        // （本函数第一行已用新档覆盖了服务端状态）。
+        sleepTimerNeedsCancel = false
         // 与 syncEngineModes 的判重戳对齐：本函数刚刚亲手下发过一次，若不同步记下这次
         // (代次, deadline)，紧接着的任意一次 syncEngineModes（切歌/恢复都会走）会认为
         // 「还没下发过」而按剩余分钟数再发一遍——服务端协程被重建，倒计时被截断几十秒。

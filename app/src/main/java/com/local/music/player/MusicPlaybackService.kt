@@ -102,6 +102,19 @@ class MusicPlaybackService : MediaSessionService() {
      */
     private var currentTrackGainMb: Int? = null
 
+    /**
+     * [currentTrackGainMb] 归属的曲目 mediaId。
+     *
+     * 为什么需要它（P1 修复）：光靠 `currentTrackGainMb == null` 无法回答「这个增益是不是
+     * 当前这首的」。响度关闭期间切歌时字段不会被刷新，于是「关着听了几首 → 打开响度」
+     * 会把上一首的增益套到当前曲上。记下归属 id 后，判据变成「id 是否相等」，
+     * 既保证不会错套，也保证同一首不会重复读文件。
+     */
+    private var gainTrackId: String? = null
+
+    /** 从 MediaItem 取稳定的归属 id（与队列用的 mediaId 同源） */
+    private fun currentTrackIdOf(item: MediaItem?): String? = item?.mediaId
+
     /** 读取响度标签的串行 IO 线程：切歌是主线程回调，标签解析要读文件头几十 KB~几 MB。
      *
      *  **为什么串行且要带代次**：用户连续快速切歌时，读标签的任务会排队，
@@ -383,8 +396,19 @@ class MusicPlaybackService : MediaSessionService() {
                         },
                     )
 
-                    // 响度标签按需读取：只在「响度归一」开着时才付出这个 IO 代价
-                    if (audioFxSettings.loudnessNorm) scheduleTrackGainRead(mediaItem)
+                    // 响度标签按需读取（P1 修复：**无条件调用**，不再外包 if）。
+                    //
+                    // 旧写法 `if (audioFxSettings.loudnessNorm) scheduleTrackGainRead(...)`
+                    // 把「清掉上一首增益」和「读新标签」绑在同一个条件里，于是响度关着时
+                    // 切歌**不清** currentTrackGainMb —— 缓存里留着上一首的值。用户随后
+                    // 打开响度归一，applyAudioFxSettings 里 `currentTrackGainMb == null`
+                    // 的补读判断不成立，直接把**上一首**的增益套到当前曲上
+                    // （le.setTargetGain 立即生效），音量突跳，直到下次切歌才自愈。
+                    //
+                    // scheduleTrackGainRead 自身的前几行就是「作废旧增益 + 关掉 enhancer」，
+                    // 然后才 `if (!loudnessNorm) return` —— 所以无条件调用既保证旧值必被清掉，
+                    // 又保证开关关闭时不会产生任何文件 IO。
+                    scheduleTrackGainRead(mediaItem)
 
                     // 通知/锁屏封面补铺：装载时只铺了 startIndex 起的一小段（Binder 预算），
                     // 播过窗口后当前曲封面会变默认图且永不自愈——这里按新曲补一张。
@@ -799,7 +823,12 @@ class MusicPlaybackService : MediaSessionService() {
         // 若只等下一次切歌，用户会觉得「开了没用」。这里补一次当前曲的读取。
         // 只在「关 → 开」这个边沿触发：否则每次 applyAudioFxSettings（切档/切歌/会话重建）
         // 都会重新读一遍文件，白白产生 IO。
-        if (loudnessJustEnabled && currentTrackGainMb == null) {
+        //
+        // **不能再用 `currentTrackGainMb == null` 当判据**（P1 修复）：上面切歌路径已改为
+        // 无条件清空该字段，但「关闭响度时切歌」仍可能让字段停在上一首的值上（旧版本遗留、
+        // 或本次会话内某条异常路径）。真正要问的是「这个增益属于当前曲吗」——
+        // 用 `gainTrackId` 比对才可靠：不等就重读，等于就什么都不做（避免重复 IO）。
+        if (loudnessJustEnabled && gainTrackId != currentTrackIdOf(mediaSession?.player?.currentMediaItem)) {
             scheduleTrackGainRead(mediaSession?.player?.currentMediaItem)
         }
 
@@ -859,6 +888,10 @@ class MusicPlaybackService : MediaSessionService() {
     private fun scheduleTrackGainRead(mediaItem: MediaItem?) {
         val token = ++trackGainToken
         currentTrackGainMb = null
+        // 归属 id 必须与「作废旧增益」同步更新：它记录的是「接下来要读的是哪一首」。
+        // 若这一首读不到标签（下面提前 return），字段仍指向它 —— 此时增益为 null，
+        // applyAudioFxSettings 不会误用任何值，语义正确。
+        gainTrackId = currentTrackIdOf(mediaItem)
         // 标签丢了要立刻把补偿撤掉，否则上一首的增益会继续作用在新曲上（等于乱套增益）
         runCatching { loudnessEnhancer?.enabled = false }
         if (!audioFxSettings.loudnessNorm) return

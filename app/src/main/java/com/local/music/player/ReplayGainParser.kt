@@ -35,9 +35,21 @@ import java.io.PushbackInputStream
  */
 object ReplayGainParser {
 
-    /** ReplayGain 2.0 参考响度（89 dB SPL）。标签值 = 参考响度 − 曲目响度，正数 = 该曲偏轻。 */
-    private const val MIN_GAIN_MB = -24_000 // -24 dB
-    private const val MAX_GAIN_MB = 24_000 // +24 dB
+    /**
+     * 增益钳位（单位**毫贝**，与 `LoudnessEnhancer.setTargetGain` 同）。
+     *
+     * 换算关系：mB = dB × 100，所以 ±24 dB = **±2400 mB**。
+     *
+     * ⚠️ 旧值写成 ±24_000（= ±240 dB），比意图宽了 **10 倍**，等于这道防线形同虚设：
+     * 一个写着 `+300 dB` 的脏标签会被钳到 240 dB 原样交给 LoudnessEnhancer。
+     * 单测曾把这个错值写成断言（`assertEquals(24_000, ...)`），所以测试也拦不住。
+     *
+     * 为什么选 ±24 dB 而不是更宽：正常母带与流媒体曲目之间的响度差在 10–20 dB 量级，
+     * ±24 dB 已覆盖全部真实场景；再大的值只可能来自损坏/伪造标签，
+     * 此时正确行为是「钳到边界」而不是「相信它」。
+     */
+    private const val MIN_GAIN_MB = -2_400 // -24 dB
+    private const val MAX_GAIN_MB = 2_400 // +24 dB
 
     /** ID3 帧数据体上限：TXXX 正常只有几十字节；超过这个数说明不是我们要的帧或文件损坏 */
     private const val MAX_FRAME_BYTES = 64 * 1024

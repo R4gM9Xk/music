@@ -51,16 +51,13 @@ import com.local.music.core.ui.components.veilTint
 import com.local.music.core.ui.components.GlassNavBar
 import com.local.music.core.ui.components.LocalHazeState
 import com.local.music.core.ui.components.PlayerFlight
-import com.local.music.core.ui.components.drawLiquidGlass
 import com.local.music.core.ui.components.glassVeil
-import com.local.music.core.ui.components.liquidFill
-import com.local.music.core.ui.components.liquidGlassBrushes
-import com.local.music.core.ui.components.liquidHazeTint
 import com.local.music.core.ui.theme.GlassColors
 import com.local.music.core.ui.theme.GlassIcons
 import com.local.music.core.ui.theme.LocalAuroraPalette
 import com.local.music.core.ui.theme.LocalGlassColors
 import com.local.music.core.ui.theme.R
+import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeProgressive
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -95,9 +92,10 @@ import kotlin.math.roundToInt
  * 3. 迷你条进度线：真身 D6 已改**纯 seed2**，替身不得再画渐变（否则右端跳色）；
  * 4. 封面起点圆角：真身 C4 嵌套圆角是 **16dp**（字面量），替身起点不得再用 R.Thumb10
  *    （旧值 10dp 让 42dp 封面四角弧线差 6dp）；
- * 5. 玻璃面板落点端：真身 v11 已升 **GlassLevel.Liquid**（方向性斜面 + specular、
- *    无描边/顶线），替身必须落在同一档——见 [FlightGlassPanel] 的 KDoc；
- * 6. 与之无关但一并核过：`PlayerGlass` 的 rect 变小后，[FlightGlassPanel] 的 R28 圆角与
+ * 5. 玻璃面板落点端：真身控制台已降为 **GlassLevel.Md**（1dp 均匀描边、无顶线、
+ *    无方向性斜面/specular），替身必须落在同一档——旧实现落在 Liquid，落地帧
+ *    tint 褪色 + 装饰蒸发 + 表观模糊差 2.3 倍。详见 [FlightGlassPanel] 的 KDoc；
+ * 6. 与之无关但一并核过：`PlayerGlass` 的 rect 变小后，[FlightGlassPanel] 的 R20 圆角与
  *    描边画法仍然成立（它按 size 自适应画，无硬编码宽高）。
  *
  * **必须在 PlayerScreen 侧同步**（不在本文件，列出以免漏）：歌名组出卡后不再是玻璃卡的
@@ -171,7 +169,12 @@ fun PlayerFlightOverlay(
                     flight.phase == PlayerFlight.Phase.Entering ->
                         (1f - flight.playerCoincidence()).coerceIn(0f, 1f)
                     flight.phase == PlayerFlight.Phase.Exiting ->
-                        (1f - maxOf(flight.playerCoincidence(), flight.miniCoincidence())).coerceIn(0f, 1f)
+                        // 播放页端改用 **t 基交接窗**（2026-11-29 缺陷「退出起点跳变」）：
+                        // 旧 24px 几何重合窗在快起缓动下首帧即被穿过——真身瞬间隐没、
+                        // 替身已在路径 84px 处凭空接位（录屏实证的一帧硬切）。
+                        // 现与真身按 [Flight.exitPlayerHandoff] 互补淡变，从逐像素重合点起步；
+                        // 迷你条端仍用几何重合窗（慢收缓动下自然拉长，落地交叉不变）。
+                        (1f - maxOf(flight.exitPlayerHandoff(), flight.miniCoincidence())).coerceIn(0f, 1f)
                     else -> 1f
                 }
                 // 按压回弹接续（衔接修复②）：迷你条的 pressScale(.97) 回弹被 Chrome 卸载
@@ -200,40 +203,67 @@ fun PlayerFlightOverlay(
         // （偏亮 + 消退节奏不对，旧审计 P3-23）——衔接修复③。
         if (flight.phase == PlayerFlight.Phase.Entering && flight.entryNavOwnedByOverlay) {
             snap[FlightKeys.MiniNav]?.let { navRect ->
+                // ⚠️ 导航行贴在底座**下沿**，不是顶沿（衔接缺陷之一，本轮修正）。
+                // [FlightKeys.MiniNav] 挂在 `GlassChrome` 的整块 GlassSurface 上（迷你播放区
+                // 60 + 分隔线 1 + 导航 54 ≈ 115dp），而 [GlassNavBar] 自己是 54dp 高的一行。
+                // 旧实现把 54dp 的行按 base 的**原点**（顶边）摆、再被 `.size(baseHeight)` 撑到
+                // 115dp，于是三枚图标连同指示线整体上移约 61dp —— 正好压在「告白气球 / 周杰伦」
+                // 那两行字上。点按迷你条的瞬间，图标从它们该在的地方**瞬跳**到文字上，
+                // 再随飞行淡出，读起来就是「衔接处错位」。
+                val navBarHeightPx = with(density) { 54.dp.toPx() }
                 GlassNavBar(
                     selected = flight.entryNavSelected,
                     onSelect = {},
                     modifier = Modifier
-                        .offset { IntOffset(navRect.left.roundToInt(), navRect.top.roundToInt()) }
-                        .size(with(density) { DpSize(navRect.width.toDp(), navRect.height.toDp()) })
+                        .offset {
+                            IntOffset(
+                                navRect.left.roundToInt(),
+                                (navRect.bottom - navBarHeightPx).roundToInt(),
+                            )
+                        }
+                        .size(with(density) { DpSize(navRect.width.toDp(), 54.dp) })
                         .graphicsLayer { alpha = 1f - tAt() },
                 )
             }
         }
 
-        // ── 玻璃面板：Hi(迷你条) → Liquid(控制台)，填充/装饰随 t 插值，R角两端同为 28 ──
-        run {
-            val rect = flightRect(FlightKeys.MiniGlass, FlightKeys.PlayerGlass)
+        // ── 玻璃面板：Hi(迷你条底座) → Md(控制台)，填充/模糊随 t 插值，R角两端同为 20 ──
+        run {            // 起点用 **MiniNav**（整块控制底座 115dp）而不是 MiniGlass（只有上半 60dp）：
+            //
+            // 真身是一块玻璃 —— `GlassChrome` 的 `GlassSurface` 同时包住迷你播放区与导航区，
+            // 圆角 20 只在整块底座的四角。旧实现让替身从 MiniGlass 起飞，于是：
+            // - 进入第一帧，替身面板只有底座上半截、且**下边两角是圆的**（R20 裁在 60dp 处），
+            //   而真身底座在同一个 y 上是连续的玻璃 → 底座中段凭空多出一条圆角接缝；
+            // - 导航区（下方 54dp）**完全没有玻璃**：覆盖层只单独画了一排图标与指示线
+            //   （[GlassNavBar] 本身不带材质），于是图标浮在曲库列表上淡出 420ms。
+            //   这正是用户说的「衔接处没有处理好」之一。
+            // 起点换成 MiniNav 后，t=0 的替身与真身底座逐像素同形（同 rect、同 R20），
+            // 导航图标画在自己的玻璃上；落点端仍是控制台（R20），两端圆角依旧同值。
+            //
+            // 迷你条进度线替身仍用 MiniGlass（它只属于上半区），见下一个 run。
+            val rect = flightRect(FlightKeys.MiniNav, FlightKeys.PlayerGlass)
             FlightGlassPanel(
                 rect = rect,
                 tAt = tAt,
                 hazeState = appHaze,
                 glass = glass,
-                // specular 的光影驱动与真身控制台同值（state.progressFraction）：
-                // 落地帧亮斑位置不能跳。progressProvider 本来就是绘制期取值函数。
-                liquidMotion = progressProvider,
                 modifier = Modifier.flightOffset(rect, tAt).flightSize(rect, tAt),
             )
             // ── 迷你条进度线替身：真身迷你条底部 2.5dp 进度线（12dp 内缩、2dp 圆角、
             //    15% 轨道 + **纯 seed2** 已播段，D6）。替身缺了它，点按瞬间这条线
             //    会凭空消失、落地时又凭空出现；控制台端没有此元素，随 t 淡出。t=0 时与
             //    真身逐像素一致（几何/配色/裁切同源复制）。
+            //
+            // **几何必须用 MiniGlass 而不是上面的 rect**（那是底座→控制台）：这条线在真身里
+            // 属于迷你播放区（MiniGlass 60dp 的下沿 12dp 内缩），不是整块底座的下沿。
+            // 用底座 rect 会让它在 t=0 时落在导航区下方 50dp 处 —— 起飞第一帧就跳位。
+            val lineRect = flightRect(FlightKeys.MiniGlass, FlightKeys.PlayerGlass)
             Box(
                 Modifier
-                    .flightOffset(rect, tAt)
-                    .flightSize(rect, tAt)
+                    .flightOffset(lineRect, tAt)
+                    .flightSize(lineRect, tAt)
                     .graphicsLayer {
-                        // 与迷你条玻璃同形裁切：R28 圆角在底边削掉线端的形状与真身一致
+                        // 与迷你条玻璃同形裁切：R20 圆角在底边削掉线端的形状与真身一致
                         shape = FlightPanelShape
                         clip = true
                         alpha = (1f - tAt()).coerceIn(0f, 1f)
@@ -441,34 +471,46 @@ fun PlayerFlightOverlay(
 }
 
 /**
- * 飞行替身的玻璃面板：Hi(迷你条) → **Liquid**(控制台)，R角两端同为 28。
+ * 飞行替身的玻璃面板：Hi(迷你条) → **Md**(控制台)，R角两端同为 20。
  *
- * ## 为什么落点端必须是 Liquid（A4 审计 Minor-5）
+ * ## 落点端为什么是 Md 而不是 Liquid（2026-11-28 第二轮修正，缺陷「飞行转场衔接」）
  *
- * v11 把播放页控制台升到 `GlassLevel.Liquid`（方向性斜面 + specular、无描边、无顶线），
- * 替身却仍落在 Md：落地交叉淡化窗内，均匀描边/顶线会「褪掉」、白霜色相偏移成 accent
- * 有色、斜面与 specular 凭空出现——正是本文件 KDoc 警告的「任何一层差一档，交接时
- * 明度跳变」。现在两端逐层同源：
+ * 本函数旧版落的端点是 `Liquid`，KDoc 也大段论证「落点端必须是 Liquid」。那个前提**已经
+ * 过期**：`PlayerScreen` 的控制台后来从 Liquid 降成了 `GlassLevel.Md`（见那里的
+ * 「为什么降档」注释）。`git log -S "GlassLevel.Liquid"` 可以复核这条改动只发生在真身
+ * 一侧，替身没跟——于是替身落点与真身**三处同时不一致**，落地交叉淡化窗内逐项跳变：
  *
- * - **haze tint**：hi → [liquidHazeTint]（真身 `glassHaze` 的 Liquid 配方，跨模块共用
- *   同一份函数，不复制 0.55/0.14 这些魔数）；
- * - **模糊半径全程 26dp**：Hi 与 Liquid 的真身半径都是 26（Md 才是 20），旧实现
- *   26→20 插值在落地端反而与真身差 6dp——这是**实打实的端点错误**，不是观感差异。
- *   半径固定后，飞行中真正随 t 变的只剩 tint，`HazeStyle` 仍每帧重建一次（haze 1.6
- *   的 API 天花板，样式对象只能在组合期构造），代价已收到最小；
- * - **内衬（veil）**：迷你条真身带 glassVeil（通透玻璃），控制台没有——随 t 淡到透明；
- * - **描边 + 顶线**：Hi 独家装饰，alpha 随 t 淡出（Liquid 不画这两层）；
- * - **方向性斜面 + specular**：alpha 随 t 淡入，t=1 时与真身共用 `liquidGlassBrushes` /
- *   `drawLiquidGlass`（同一套笔刷与绘制顺序）。specular 的 motion 取播放进度，与真身
- *   控制台的 `liquidMotion` 同值，落地帧亮斑位置不跳。
+ * | 层 | 替身旧落点（Liquid） | 真身现在（Md） | 落地瞬间的观感 |
+ * |---|---|---|---|
+ * | tint | `liquidHazeTint`（白霜混 seed2 色相） | `glass.fill(Md)`（纯白霜） | 玻璃**褪色**：accent 色偏凭空消失 |
+ * | 表观模糊 | 26dp | **60dp**（20dp × Auto 的 1/3 采样，见下） | 背后内容**一眼变糊**，像换了一块玻璃 |
+ * | 装饰 | 4 笔方向性斜面 + specular，无均匀描边 | 1dp 均匀描边，无顶线、无 specular | specular 与斜边**同时蒸发**，只剩描边 |
  *
- * 无 haze 退化路径（LocalHazeState 为 null）才回退普通 fill——终点是 **Liquid 的填充**
- * （而非 Md），对齐 GlassSurface 的 !hazed 分支。
+ * 三项里最隐蔽的是**表观模糊**：真身走 `glassHaze(Md)`，它**没有**设 `inputScale`，
+ * 于是 haze 的 Auto 判据（radius ≥ 7dp 且无 progressive → s = 0.3334）生效，屏幕上的
+ * 模糊是 `radius / s` ≈ **60dp**。替身旧实现显式 `HazeInputScale.None` 且半径 26dp，
+ * 表观只有 26dp。两端半径数字看着「都合理」，实际相差 2.3 倍——这正是本文件反复警告
+ * 的「端点差一档」中最难靠肉眼定位的一种：飞行途中一切正常，只有落地那一帧突然变糊。
+ *
+ * ## 现在的对齐方式
+ *
+ * - **inputScale 全程 `None`（s=1.0）**：起点必须与迷你条真身一致（`blurVeil` 用 None），
+ *   这一点不能动。既然 s 锁定 1.0，**表观模糊就等于半径**，于是落点端要写的是真身的
+ *   *表观* 值 60dp，而不是它的 *配置* 值 20dp。半径按 `lerp(6.dp, 60.dp, t)` 插值，
+ *   整段飞行的模糊量单调、且两端各自与真身逐像素同值。
+ * - **tint**：`veilTint(Chrome)` → `glass.fill(GlassLevel.Md)`，与真身同一份函数
+ *   （不复制数字）。
+ * - **描边**：两端都有一条 1dp 均匀描边（Hi 有、Md 有）→ **全程 alpha = 1**，
+ *   旧实现让它随 t 淡出是错的，那会在飞行中段短暂「无边框」。
+ * - **顶线**：Hi 独家（Md 不画）→ alpha = 1 − t 淡出，保持不变。
+ * - **内衬 veil**：只有迷你条有 → 随 t 淡到透明，保持不变。
+ * - **方向性斜面 + specular 已整体删除**：真身不再是 Liquid，再淡入这两层就是无中生有。
+ *
+ * 无 haze 退化路径（LocalHazeState 为 null）的填充终点同步改成 `glass.fill(Md)`，
+ * 对齐 `GlassSurface` 的 !hazed 分支。
  *
  * haze 样式参数是仅有的组合期 t 读取（haze 1.6 无绘制期样式 API），隔离在本节点最小
- * 重组域；其余全部在绘制期读取。Brush 全部在 drawWithCache 的 cache 块构造；飞行中
- * 面板尺寸逐帧变化会令 cache 重建（这是尺寸真变的固有代价），但静止/等待期帧间复用，
- * 且不再有 drawBehind 里的无条件 `horizontalGradient` 分配。
+ * 重组域；其余全部在绘制期读取。Brush 全部在 drawWithCache 的 cache 块构造。
  */
 @Composable
 private fun FlightGlassPanel(
@@ -476,24 +518,23 @@ private fun FlightGlassPanel(
     tAt: () -> Float,
     hazeState: HazeState?,
     glass: GlassColors,
-    liquidMotion: () -> Float,
     modifier: Modifier = Modifier,
 ) {
-    val palette = LocalAuroraPalette.current
     // 仅有的组合期 t 读取：haze 样式参数（见上）
     val t = tAt()
     // ── 起点必须与真身同源（2026-11-21 用户反馈「Chrome 遮住下方文字」）──
     //
-    // 真身已改为 chromeHaze 配方：tint 只有 hi 的 1/3 浓度、半径 36dp、竖向 progressive。
-    // 替身若继续用 `glass.hi` 原浓度 + 26dp 无 progressive，起飞第一帧就会从
-    // 「通透模糊」跳到「近实色板」——这正是本文件反复警告的「端点差一档」。
+    // 真身已改为 chromeHaze 配方：tint 只有 hi 的 1/3 浓度、半径 6dp、无 progressive。
+    // 替身若继续用 `glass.hi` 原浓度 + 26dp，起飞第一帧就会从「通透模糊」跳到
+    // 「近实色板」——这正是本文件反复警告的「端点差一档」。
     //
-    // 所以起点端用与 chromeHaze 完全相同的三个参数，随 t 走向 Liquid 端点：
-    // - tint：hi×0.35 → liquidHazeTint
-    // - 半径：36 → 26（Liquid 真身是 26，见 HazeGlass.glassHaze 的 level 映射）
-    // - progressive：起点开、终点关（控制台是 360dp 的大面板，竖向衰减在那里没有意义）
+    // 落点端见上方 KDoc 的对齐表：tint 走 `glass.fill(Md)`，模糊表观 60dp。
     val chromeTintStart = veilTint(glass, BlurVeilKind.Chrome)
-    val tint = lerp(chromeTintStart, liquidHazeTint(glass, palette), t)
+    // 落点是 Md 的填充（`GlassColors.md` 就是 `fill(GlassLevel.Md)` 的逐字节同值；
+    // `fill()` 是 core-ui 的 internal，跨模块只能读已公开的 token —— 两者由
+    // GlassTheme 的 `val md` 单点定义，不是复制魔数）。
+    val mdFill = glass.md
+    val tint = lerp(chromeTintStart, mdFill, t)
     // 迷你条真身的玻璃内衬（glassVeil）：替身起点必须与真身同源，随 t 淡到透明
     // （落点控制台无内衬）。在组合期取值，绘制期只做 lerp。
     //
@@ -513,18 +554,41 @@ private fun FlightGlassPanel(
                         style = HazeStyle(
                             backgroundColor = Color.Transparent,
                             tints = listOf(HazeTint(tint)),
-                            // 12 → 26：起点对齐 chrome 档（已降到 12dp），终点对齐 Liquid 真身 26dp
-                            blurRadius = lerp(12.dp, 26.dp, t),
+                            // 6 → 60：起点对齐 chrome 档（已压到 6dp）；终点对齐 Md 真身的
+                            // **表观**模糊（配置 20dp ÷ Auto 的 1/3 采样 ≈ 60dp）。见 KDoc。
+                            blurRadius = lerp(6.dp, 60.dp, t),
                             noiseFactor = 0.05f,
                             fallbackTint = HazeTint(tint),
                         ),
                     ) {
+                        // ⚠️ inputScale 必须与真身一致（2026-11-28 第六轮修正）
+                        //
+                        // 真身 blurVeil 用 `HazeInputScale.None`（s=1.0，全分辨率，
+                        // 表观模糊 = radius）。替身若走默认 Auto，会因「挂了 progressive」
+                        // 取 s=0.5 → 表观模糊变成 2×radius，飞行途中模糊量直接翻倍。
+                        //
+                        // 这是比「端点差一档」更隐蔽的问题：两端半径都对，但降采样比例
+                        // 不同，整段飞行的模糊量是错的。
+                        this.inputScale = HazeInputScale.None
+
                         // 起点用真身同款竖向 progressive，随 t 淡出到「无 progressive」
                         // （t=1 时 intensity 恒 1 等价于关闭）
+                        //
+                        // ⚠️ 2026-11-28 第五轮起：真身 BlurVeilKind.Chrome 的 endIntensity
+                        // 已改为 1.0（均匀模糊，**完全不挂 progressive**），因为半径压到
+                        // 8dp 后下沿不能再衰减。替身这里必须同样在起点端不挂 progressive，
+                        // 否则起飞第一帧会从「均匀薄雾」跳成「上清下糊」——正是本文件
+                        // 反复警告的「端点差一档」。
+                        //
+                        // 判据用 t < 1f 而非恒真：t=1（落点控制台）本来就该无 progressive，
+                        // 而 t=0（迷你条真身）现在也是无 progressive → 整段飞行都不挂，
+                        // 与真身两端完全同源。
                         if (t < 1f) {
                             this.progressive = HazeProgressive.verticalGradient(
                                 startIntensity = 1f,
-                                endIntensity = lerp(0.92f, 1f, t),
+                                // 起点 1.0（与真身一致：均匀）→ 终点 1.0（无 progressive）。
+                                // 保留这段结构是为了将来真身若恢复渐变，这里只需改一个数。
+                                endIntensity = 1f,
                                 preferPerformance = false,
                             )
                         }
@@ -539,24 +603,24 @@ private fun FlightGlassPanel(
                     startX = size.width * 0.08f,
                     endX = size.width * 0.92f,
                 )
-                val decor = liquidGlassBrushes(glass, size)
                 val sw = 1.dp.toPx()
                 onDrawBehind {
                     val t2 = tAt()
-                    // 无 haze 退化路径才补填充（有 haze 时填充交给 tint）
-                    if (hazeState == null) drawRect(lerp(glass.hi, glass.liquidFill, t2))
-                    // 迷你条专属内衬（veil）随 t 淡出（落点在 haze 结果之上、描边/装饰之下）
+                    // 无 haze 退化路径才补填充（有 haze 时填充交给 tint）。
+                    // 终点是 Md 的填充——与 GlassSurface 的 !hazed 分支逐像素同值。
+                    if (hazeState == null) drawRect(lerp(glass.hi, mdFill, t2))
+                    // 迷你条专属内衬（veil）随 t 淡出（落点在 haze 结果之上、描边之下）
                     drawRect(lerp(veil, Color.Transparent, t2))
-                    // 1px 常规描边：Hi 专属，随 t 淡出（Liquid 不画均匀描边）
+                    // 1px 均匀描边：**两端都有**（Hi 有、Md 有）→ alpha 恒 1。
+                    // 旧实现让它随 t 淡出，导致飞行中段短暂「无边框」——那本身就是衔接缺陷。
                     drawRoundRect(
                         color = glass.strokeSoft,
                         topLeft = Offset(sw / 2f, sw / 2f),
                         size = Size(size.width - sw, size.height - sw),
                         cornerRadius = CornerRadius(FlightPanelRadiusPx() - sw / 2f),
                         style = Stroke(sw),
-                        alpha = 1f - t2,
                     )
-                    // 顶部亮线：同样是 Hi 独家装饰（Liquid 用方向性斜面替代），随后淡出
+                    // 顶部亮线：Hi 独家装饰（Md 不画顶线），随后淡出
                     drawLine(
                         brush = topLine,
                         start = Offset(size.width * 0.08f, 0.5f),
@@ -564,8 +628,8 @@ private fun FlightGlassPanel(
                         strokeWidth = sw,
                         alpha = 1f - t2,
                     )
-                    // Liquid 装饰淡入：t=0 完全不可见（迷你条是 Hi），t=1 与真身同源同序
-                    drawLiquidGlass(decor, liquidMotion(), t2)
+                    // 方向性斜面 + specular **已删除**：真身控制台不再是 Liquid（见 KDoc），
+                    // 淡入这两层等于给 Md 面板凭空加装饰，落地帧它们会整片消失。
                 }
             },
     )

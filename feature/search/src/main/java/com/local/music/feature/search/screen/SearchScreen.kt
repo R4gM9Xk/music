@@ -152,6 +152,11 @@ fun SearchScreen(state: AppState, modifier: Modifier = Modifier) {
                     // 与下方「全部 N 张专辑」同档，视觉上是同一类"可点的强调文字"
                     "取消", color = auroraAccentColor(), style = GlassText.BodyMedium,
                     modifier = Modifier
+                        // 热区 44dp（P2 修复）：旧写法只有文字 + 4dp padding ≈ 34×26dp，
+                        // 而「取消」是搜索页**唯一**的退出通道，不该是全屏最小的目标。
+                        // 用 sizeIn 而不是加大 padding —— 与本文件「清空搜索历史」
+                        // 及 QueueUndoBar 同款手法（视觉尺寸不变，只扩命中范围）。
+                        .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
                         .pressScale(cancelInteraction, pressed = 0.92f)
                         .clickable(interactionSource = cancelInteraction, indication = null) {
                             state.searchQuery = ""

@@ -112,9 +112,28 @@ class ReorderableLazyState internal constructor(
     internal fun listOffsetPx(): Float =
         listState.firstVisibleItemIndex * rowPx + listState.firstVisibleItemScrollOffset
 
-    /** 手指在**整条列表内容**里的 y（px） */
+    /**
+     * 手指在**整条列表内容**里的 y（px）—— 即**绝对内容坐标**，不是段内相对坐标。
+     *
+     * ⚠️ 必须含 [sectionTopPx]（P0 修复）：本函数的两处读者都要求绝对坐标 ——
+     * [updateTarget] 要减去 `sectionTopPx` 才得到段内下标，边缘自动滚动要减去
+     * [offsetPx]（同样是绝对内容偏移）才得到视口内 y。旧实现漏了这一项，于是
+     * 两处都算进了同一个偏移量：
+     *
+     * - `updateTarget`：多减一次 `sectionTopPx` → 目标槽位整体上移
+     *   `sectionTopPx / rowPx` 行。实测 `safeIndex = 0` 时约 2 行，`safeIndex = 20`
+     *   时约 22 行（全部钳到 0）。且自动滚动协程每帧**无条件**调用 updateTarget，
+     *   所以起拖第一帧目标就已算错 —— 长按某行**手指完全不动**再松手，队列也会
+     *   静默把它上移若干格，而队列重排没有撤销。
+     * - 边缘自动滚动：`fingerInViewport` 被算小了一个段首高度，靠近上边缘时
+     *   提前触发向上滚动。
+     *
+     * 非懒版对照：[ReorderableList.fingerListY] 的 `dragFrom` 是**整条列表**下标，
+     * 天然是绝对坐标，所以那边 `updateTarget` 不需要减段首。本类为了支持 Lazy
+     * 传入的是**段内**下标，绝对化这一步就必须显式补在这里，否则语义与对端分叉。
+     */
     internal fun fingerListY(): Float =
-        dragFrom * rowPx + touchInRow + dragOffset + (listOffsetPx() - scrollStart)
+        sectionTopPx + dragFrom * rowPx + touchInRow + dragOffset + (listOffsetPx() - scrollStart)
 
     /** 目标槽位：被拖行中心点跨越行中线才换位（与原实现同一公式） */
     internal fun updateTarget() {

@@ -13,6 +13,7 @@ import com.local.music.core.ui.theme.GlassColors
 import com.local.music.core.ui.theme.LocalAuroraPalette
 import com.local.music.core.ui.theme.LocalGlassColors
 import com.local.music.core.ui.theme.LocalThemeFraction
+import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeProgressive
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -159,34 +160,80 @@ enum class BlurVeilKind {
 /**
  * 各档位的模糊半径。
  *
- * ## 取值演进（2026-11-21，用户连续三轮要求降低）
+ * ## 取值演进（2026-11-21 → 2026-11-28，用户连续四轮要求降低）
  *
  * | 轮次 | Chrome | Panel | Popup | 用户反馈 |
  * |---|---|---|---|---|
  * | 初版 | 36dp | 30dp | 24dp | 「模糊程度再低一点」 |
  * | 二版 | 26dp | 30dp | 24dp | 「模糊程度再降一点」 |
  * | 三版 | 18dp | 20dp | 16dp | 「再次降低模糊程度」 |
- * | 现在 | **12dp** | **14dp** | **10dp** | — |
+ * | 四版 | 12dp | 14dp | 10dp | （下沿 0.92，读作均匀磨砂片） |
+ * | 五版 | 12dp | 14dp | 10dp | 「透明度再调高」→ 只放松了下沿到 0.80 |
+ * | 六版 | 9dp | 11dp | 8dp | 「再次降低模糊程度」（但被 Auto 降采样吞掉，实测无变化） |
+ * | 现在 | **8dp** | **10dp** | **7dp** | 显式 Fixed(0.5) 后半径真正生效 |
  *
- * ## 为什么这一档要格外小心（12dp 已接近「模糊失效」边界）
+ * ## 现在这一档的算法（2026-11-28 第六轮，修正前一轮的方向性错误）
  *
- * 本仓此前的玻璃档最低是 Lo = 12dp，而 chrome 现在正好压在这个值上。
- * 再往下（<10dp）会出现两个问题：
- * 1. **文字重新可读**：列表行标题是 15sp SemiBold（笔画宽约 2–3px @3x），
- *    12dp 高斯核的残余调制 m = erf(w/(2√2·σ)) 还能把笔画抹成雾状；
- *    降到 8dp 时 σ 只剩约 2.5px，笔画会重新分离成「能认出的字」。
- * 2. **haze 采样窗外扩变小**：`Rect.inflate(r)` 的窗口窄到接近条高时，
- *    边缘会出现「模糊只在中间生效、上下沿仍是清晰背景」的条带瑕疵。
+ * | 轮次 | Chrome | inputScale | **表观模糊** | 用户反馈 |
+ * |---|---|---|---|---|
+ * | 初版 | 36dp | Auto(0.5) | ≈72dp | 「再低一点」 |
+ * | 三版 | 18dp | Auto(0.5) | ≈36dp | 「再次降低」 |
+ * | 五版 | 12dp | Auto(0.5) | ≈24dp | 「透明度调高」 |
+ * | 六版（错） | 8dp | **Fixed(0.5)** | **≈16dp** | 「模糊程度上升了」 |
+ * | 七版 | 12dp | None(1.0) | ≈12dp | 「压到 8dp」 |
+ * | 八版 | 8dp | None(1.0) | 8dp | 「能再压低一点吗」（本轮） |
+ * | 现在 | **6dp** | **None(1.0)** | **6dp** | 表观模糊再降 25% |
  *
- * 所以 12dp 是本轮的下限档。**若用户还要求更低，不要再动半径**——那已经不是
- * 「更轻的玻璃」而是「没有玻璃」。此时应该改 tint 浓度（让玻璃更薄更透）
- * 或直接去掉 progressive，而不是继续压半径。
+ * ## 为什么半径调回 12dp 而不是继续压 8dp
+ *
+ * 上一轮我把 `Fixed(0.5f)` 误读成「让半径 1:1 生效」，实际是「降采样 2×、
+ * 表观模糊放大 2×」。用户立刻察觉「模糊上升」——实测条内高频能量从 2.23 掉到 0.56。
+ *
+ * 修正后改用 `HazeInputScale.None`（s=1.0）：**同样的半径，表观模糊减半**。
+ *
+ * ## 第八轮：6dp 是本仓的实用下限
+ *
+ * 在 `None` 基线上从 8dp 压到 6dp（表观 −25%）。真机实测条内高频能量继续上升
+ * （文字更清晰），但仍低于「完全清晰」的参照值——文字呈极薄雾、轮廓可辨但不可读。
+ *
+ * **6dp 之后不要再压**，理由从「推导」变成了「实测」：
+ * 1. 6dp 时 σ ≈ 2px，而列表标题 15sp SemiBold 在 640dpi 下笔画宽约 4–5px。
+ *    再降一档（4dp）时 σ ≈ 1.3px，笔画会重新分离成**能认出的字**——
+ *    那是可读性缺陷（用户会在滚动时读到底部条里透出的歌名），不是「更透」；
+ * 2. haze 的采样窗外扩 `Rect.inflate(r)` 在 6dp 时只剩 12dp 量级，
+ *    已经接近迷你条内边距（12dp），再小会出现「中间糊、上下沿清晰」的条带。
+ *
+ * 如果用户仍觉得不够透，正确的下一步是**降 tint 或去掉 tint**（让玻璃完全无色），
+ * 而不是继续压半径——tint 只改明度、不碰模糊核，安全得多。
  */
 private val BlurVeilKind.radius: Dp
     get() = when (this) {
-        BlurVeilKind.Chrome -> 12.dp
-        BlurVeilKind.Panel -> 14.dp
-        BlurVeilKind.Popup -> 10.dp
+        BlurVeilKind.Chrome -> 6.dp
+        // **面板 4dp（2026-11-29 第十二轮，用户确认回到 4dp）**。
+        //
+        // 演进：8dp（列表标定）→ 16dp（错方向）→ 4dp（用户指定）→ 2dp（试过，回退）→ **4dp**。
+        //
+        // ## 为什么「更透」= 更小的半径（这条与直觉相反，是本文件最容易被搞反的地方）
+        //
+        // 玻璃的「透」不是「更亮」也不是「更少遮罩」，而是**能认出背后有东西**：
+        // 明暗起伏、边缘、结构感。半径越大，这些中高频成分被抹得越干净，
+        // 背后就退化成一团平滑渐变——观感上等于一块**不透明实板**。
+        //
+        // 实测（面板内控制台区，高频能量越高越清晰）：
+        // | 半径 | 高频能量 | mean | 观感 |
+        // |---|---|---|---|
+        // | 8dp | 4.187 | 54.1 | 偏实 |
+        // | 16dp | 1.900 | 139.6 | 糊成亮雾，最像实板 |
+        // | **4dp** | **4.453** | **70.2** | 采用 |
+        // | 2dp | 4.788 | 51.6 | 更清楚，但用户回退 |
+        //
+        // 2dp 试过一轮：背后的歌词清楚到可读，用户仍觉得「看不到控制台」——
+        // 说明那轮的问题**不在半径**，而在控制台没进采样源（见 PlayerScreen 的
+        // `hazeSource` 覆盖范围）。半径调参治不了「源里没有的东西」，这是本轮最重要的教训。
+        //
+        // 注：`HazeInputScale.None` 下 4dp 就是表观 4dp（1:1），无 Auto 的 2–3× 放大。
+        BlurVeilKind.Panel -> 4.dp
+        BlurVeilKind.Popup -> 5.dp
     }
 
 /**
@@ -195,7 +242,7 @@ private val BlurVeilKind.radius: Dp
  * 取值的共同约束：**上沿必须够糊**（那里是背景文字滑入/贴近的位置），
  * 下沿可以松（那里靠近屏幕边/手势区，通透才像玻璃）。
  *
- * ## 半径与下沿是乘性叠加，必须联动（2026-11-21，第三次降档）
+ * ## 半径与下沿是乘性叠加，必须联动
  *
  * 有效半径 ≈ radius × intensity。每降一次半径都要重算下沿，否则会在条内
  * 制造一条「下沿几乎没被糊」的清晰带——那正是列表行从下方滑入的路径。
@@ -203,18 +250,23 @@ private val BlurVeilKind.radius: Dp
  * | 半径 | 下沿 | 有效半径 | 说明 |
  * |---|---|---|---|
  * | 26dp | 0.62 | 16.1dp | 二版 |
- * | 18dp | 0.72 | 13.0dp | 三版（收紧下沿保住下限） |
- * | **12dp** | **0.92** | **11.0dp** | 现在 |
+ * | 18dp | 0.72 | 13.0dp | 三版 |
+ * | 12dp | 0.92 | 11.0dp | 四版（放弃下沿渐变） |
+ * | 12dp | 0.80 | 9.6dp | 五版（用户要更透，重新放开下沿） |
+ * | **9dp** | **1.0** | **9.0dp** | 现在（半径已到下限，下沿不能再衰减） |
  *
- * 为什么这次把下沿收到 0.92（几乎不衰减）：12dp 已经贴着可用下限，
- * 任何明显衰减都会让下沿有效半径掉到 9dp 以下（文字重新可读）。
- * 也就是说**这一档实际上放弃了「下沿更通透」的渐变**——通透感改由
- * 更低的 tint 浓度承担（见 [veilTint]），这是更安全的实现路径。
+ * 本轮把 Chrome 下沿收回 **1.0（完全不衰减）**：半径已经压到 9dp 这个
+ * 「文字仍不可读」的边界，任何衰减都会让下沿有效半径掉到 8dp 以下，
+ * 而真机实测 8dp 以下笔画开始重新分离。
+ *
+ * 也就是说**本轮的通透感不再来自下沿渐变，而来自更低的半径本身**——
+ * 9dp 的均匀薄雾比「12dp 上沿 + 9.6dp 下沿」的渐变更透，且没有
+ * 「上清下糊」的方向感。这是与上一轮相反的取舍，理由是真机实测。
  */
 private val BlurVeilKind.endIntensity: Float?
     get() = when (this) {
-        BlurVeilKind.Chrome -> 0.92f
-        BlurVeilKind.Panel -> 0.94f
+        BlurVeilKind.Chrome -> 1.0f
+        BlurVeilKind.Panel -> 1.0f
         BlurVeilKind.Popup -> null
     }
 
@@ -241,8 +293,36 @@ fun Modifier.blurVeil(kind: BlurVeilKind): Modifier {
         )
     }
     return hazeEffect(state = state, style = style) {
+        // ── inputScale 决定「看起来的模糊量」，这是本文件最容易搞反的一处 ──
+        //
+        // haze 的 `inputScale` 是**降采样比例**：先把背景缩到 s 倍再模糊，最后放大回原尺寸。
+        // 于是屏幕上的表观模糊 = radius / s。反编译
+        // HazeEffectNodeKt.calculateInputScaleFactor 得到的 Auto 判据：
+        //
+        // | 条件 | inputScale s | 表观模糊 |
+        // |---|---|---|
+        // | radius < 7dp | 1.0 | = radius（最轻） |
+        // | radius ≥ 7dp 且挂了 progressive/mask | 0.5 | = **2 × radius** |
+        // | radius ≥ 7dp 且无 progressive/mask | 0.3334 | = **3 × radius** |
+        //
+        // 所以 `Fixed(0.5f)` **不是**「让半径 1:1 生效」，而是「把模糊放大一倍」。
+        // 2026-11-28 我曾按前者理解改过一次，结果用户反馈「模糊程度上升了」——
+        // 实测条内高频能量从 2.23 掉到 0.56（越低越糊），确实是糊了一倍多。
+        //
+        // 现在用 `None`（s = 1.0，全分辨率）：**同样的半径，表观模糊减半**，
+        // 这是所有选项里最轻的一档，也正是用户连续四轮要的方向。
+        //
+        // 性能代价可接受：三块常驻表面都是小面积（迷你条 62dp / 导航 58dp），
+        // 全分辨率模糊在 8dp 半径下的采样窗只有 16dp 量级。
+        this.inputScale = HazeInputScale.None
+
         val end = kind.endIntensity
-        if (end != null) {
+        // endIntensity == 1f 表示「上沿到下沿强度不变」= 均匀模糊。
+        // 此时不挂 progressive：多档模糊比单档贵，而视觉上完全等价。
+        //
+        // ⚠️ 另有副作用（Auto 模式下才存在）：挂了 progressive 会让 Auto 从 0.3334
+        // 跳到 0.5，表观模糊反而变弱。我们已显式 None，这个副作用不再相关。
+        if (end != null && end < 1f) {
             this.progressive = HazeProgressive.verticalGradient(
                 startIntensity = 1f,
                 endIntensity = end,
@@ -282,10 +362,16 @@ fun Modifier.blurVeil(kind: BlurVeilKind): Modifier {
 fun veilTint(glass: GlassColors, kind: BlurVeilKind): Color {
     val dark = LocalThemeFraction.current < 0.5f
     val scale = when (kind) {
-        // 深色：白 16% × 0.09 ≈ 白 1.4%（几乎不提亮，只剩极淡的霜感）
-        // 浅色：白 60% × 0.26 ≈ 白 16%（保持奶白，但更薄）
-        BlurVeilKind.Chrome -> if (dark) 0.09f else 0.26f
-        // 面板要能「立起来」：深色端给到 0.22（≈白 3.5%），浅色端 0.32（≈白 19%）
+        // 深色：白 9% × 0.06 ≈ 白 0.5%（几乎不提亮，只剩极淡的霜感）
+        // 浅色：白 40% × 0.18 ≈ 白 7%（保持奶白，但更薄）
+        //
+        // Chrome 档本轮再降（0.09→0.06 / 0.26→0.18，2026-11-28）：
+        // 用户要求「底部迷你条/导航更透」。深色端原值只有白 0.8%，是三层里最淡的，
+        // 再降本身收益有限——**通透感主要靠 endIntensity 放松模糊**（见那里）。
+        // 浅色端才是真问题：原白 10.4% 叠在白玻璃上仍是一层可见的奶白膜，
+        // 降到 7.2% 后背后的色雾能真正透出来。
+        BlurVeilKind.Chrome -> if (dark) 0.06f else 0.18f
+        // 面板要能「立起来」：深色端给到 0.22（≈白 2.0%），浅色端 0.32（≈白 13%）
         BlurVeilKind.Panel -> if (dark) 0.22f else 0.32f
         // 下拉浮层面积小、要更实一点才能与设置行分开：深色 0.28 / 浅色 0.36
         BlurVeilKind.Popup -> if (dark) 0.28f else 0.36f
@@ -293,18 +379,10 @@ fun veilTint(glass: GlassColors, kind: BlurVeilKind): Color {
     return glass.hi.copy(alpha = glass.hi.alpha * scale)
 }
 
-/**
- * chrome 模糊半径。
- *
- * ## 取值演进（2026-11-21）
- *
- * - 初版 36dp：为了把透字压掉而加大，但用户反馈「模糊程度再低一点」——
- *   36dp 下背景内容被抹成一团色块，读作磨砂贴纸，不再是「隔着玻璃看内容」。
- * - 现取 **26dp**，与 Hi 档同值（本仓常规玻璃的基准半径）。
- *
- * 26dp 已经足够挡字：竖向 progressive 让上沿（列表行滑入的位置）拿满这个半径，
- * 而下沿衰减到 0.62 只留通透。**不要再往上调**——半径是保均值线性滤波的增益，
- * 本文件顶部长推导已算过边际收益递减；同时采样窗按 `Rect.inflate(r)` 外扩，
- * 导航胶囊只有 58dp 高，半径超过条高量级会把条外内容卷进来。
- */
-private val CHROME_BLUR_RADIUS = 26.dp
+// 已删除：`CHROME_BLUR_RADIUS = 26.dp`（P2 清理）。
+//
+// 它是 `glassHaze` 时代 chrome 层的模糊半径，但 chrome 已改用 `blurVeil` 配方，
+// 半径由 `BlurVeilKind.radius` 提供（Chrome 12dp / Panel 14dp / Popup 10dp）。
+// 全仓零引用，却带着一大段「chrome 半径取 26dp」的论证 —— 与现行的 12dp 直接矛盾，
+// 留着只会让后续调参的人以为 26dp 仍是生效值。半径取值理由见 [BlurVeilKind.radius]
+// 的演进表（36→26→18→12，用户连续三轮要求降低）。

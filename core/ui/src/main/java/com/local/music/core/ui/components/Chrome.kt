@@ -613,7 +613,13 @@ fun GlassChrome(
             // 「模糊挡字」配方（见 MiniPlayerBar 旧注释与 BlurVeilKind 对比表）：
             // 现在整块底座共用一份材质，不再分两块各自配一遍。
             blurVeil = BlurVeilKind.Chrome,
-            scrim = glassVeil(),
+            // 不再传 scrim（P2 清理）：blurVeil 生效时 GlassSurface 会**忽略** scrim
+            // （见 Glass.kt 的 `if (scrim != null && !(blurVeil != null && hazed))`），
+            // 所以旧写法 `scrim = glassVeil()` 在正常设备上完全无效，只在退化路径生效——
+            // 但调用点读起来像「迷你条有内衬」，会误导后续调参。GlassSurface 自己的 KDoc
+            // 也明确要求「切到 blurVeil 配方时调用方必须显式传 null」。
+            // 退化路径的内衬由 blurVeil 的 fallbackTint 承担（见 HazeGlass.blurVeil）。
+            scrim = null,
             // 拟物档：底部底座是**机身面板**（平放），不是浮起来的封套。
             // 给它 Sleeve 会让它带着大投影浮在列表上，与「底座压在最下面」的物理关系相反。
             skeuoRole = com.local.music.core.ui.theme.SkeuoRole.Body,

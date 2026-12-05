@@ -422,7 +422,21 @@ fun GlassSheetLazy(
         // 在**本函数内**先扣掉面板骨架，让子项声明的高度与父级能提供的一致。
         // 只在 lazy 版扣、不动 `GlassSheet` 的公共算法：普通版有 9 个调用点，
         // 统一改会让所有面板矮 118dp（例如「歌曲操作」面板），那是不必要的回归。
-        val chromeDp = 48 + 12 + 16 + 4 + 38 // navbar + padTop + padBottom + 把手 + 标题
+        // 面板骨架高度（P2 修复：旧常量 118dp 已与实际骨架失配 10dp）
+        //
+        // 逐项对照下面真实骨架：
+        //   navbar 48 + 内容列 padBottom(16) + 把手 20 + 标题(Heading LH22 + top12 + bottom6 = 40)
+        //   + 内容列 padTop(4) = 128dp
+        //
+        // 旧值 118dp 是「12 + 16 + 4 + 38 + 48」——它算的是**改版前**的骨架
+        // （padTop 12、把手 4dp、标题 12sp 约 38dp）。后来把手从 4dp 扩到 20dp、
+        // padTop 从 12 收到 4、标题从 12sp 升到 Heading，三处变化都没同步这个常量，
+        // 净差 10dp。后果：LazyColumn 被声明得比卡片实际裁剪区高 10dp，
+        // 最后一行底部被卡片边缘切掉、脚注条与之重叠 —— 正是本常量存在的目的
+        // （见上方「内容按大的排、卡片按小的画」那段事故记录）。
+        //
+        // **改把手/标题/padding 时必须同步改这一行**，三处已在各自注释里互相指认。
+        val chromeDp = 48 + 16 + 20 + 40 + 4 // navbar + padBottom + 把手 + 标题 + padTop
         val listMaxHeight = (contentMaxHeight.value - chromeDp).dp.coerceAtLeast(160.dp)
         // 让一个**普通（非滚动）** Box 持有确定高度，LazyColumn 填满它。
         // Box 量这一层时拿到的是明确的 listMaxHeight（普通容器的尺寸由 height
@@ -1165,6 +1179,11 @@ fun QueueSheet(
                         "清空",
                         color = glass.destructive, style = GlassText.CaptionMedium,
                         modifier = Modifier
+                            // 热区 44dp（P2 修复）：旧写法只有文字 + 6/4dp padding ≈ 36×24dp，
+                            // 而这是面板里**丢弃整个待播段**的动作，不该是全屏最小的目标。
+                            // 用 sizeIn 而不是加大 padding —— 与 QueueUndoBar / GlassIconButton
+                            // 同款手法（视觉尺寸不变，只扩命中范围）。
+                            .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
                             .pressScale(clearInteraction, pressed = 0.92f)
                             .clickable(interactionSource = clearInteraction, indication = null, onClick = onClearUpNext)
                             // 读屏：可见文字只有「清空」，脱离上下文有歧义——
